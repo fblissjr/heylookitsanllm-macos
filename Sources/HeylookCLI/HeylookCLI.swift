@@ -442,8 +442,9 @@ struct HeylookCLI {
             let server = HeylookHTTPServer(router: router, host: cfg.serverHost, port: port)
             try await server.start()
             print("Heylook Server listening on http://\(cfg.serverHost):\(port) (\(registered.count) models registered, store: \(dbURL.path))")
+            fflush(stdout)
 
-            // Block indefinitely on SIGINT / SIGTERM via DispatchSourceSignal (no 24-hour exit bug!)
+            // Block indefinitely on SIGINT / SIGTERM (and optional parent stdin EOF)
             await waitForShutdownSignal()
             print("\nShutting down Heylook Server gracefully...")
             await server.stop()
@@ -461,9 +462,9 @@ struct HeylookCLI {
         final class ResumeOnce: @unchecked Sendable {
             private let lock = NSLock()
             private var resumed = false
-            private var sources: [any DispatchSourceSignal] = []
+            private var sources: [any DispatchSourceProtocol] = []
 
-            func retain(_ s: [any DispatchSourceSignal]) {
+            func retain(_ s: [any DispatchSourceProtocol]) {
                 lock.lock()
                 sources = s
                 lock.unlock()
@@ -486,11 +487,27 @@ struct HeylookCLI {
             }
         }
 
+        let watchStdinEOF = ProcessInfo.processInfo.environment["HEYLOOK_EXIT_ON_STDIN_EOF"] == "1"
         let guardBox = ResumeOnce()
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             let sigintSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global(qos: .utility))
             let sigtermSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global(qos: .utility))
-            guardBox.retain([sigintSource, sigtermSource])
+            var sources: [any DispatchSourceProtocol] = [sigintSource, sigtermSource]
+            var stdinSource: DispatchSourceRead?
+            if watchStdinEOF {
+                let reader = DispatchSource.makeReadSource(fileDescriptor: STDIN_FILENO, queue: .global(qos: .utility))
+                reader.setEventHandler {
+                    var buf = [UInt8](repeating: 0, count: 64)
+                    let n = Darwin.read(STDIN_FILENO, &buf, buf.count)
+                    if n <= 0 {
+                        guardBox.finish(cont)
+                    }
+                }
+                reader.setCancelHandler {}
+                sources.append(reader)
+                stdinSource = reader
+            }
+            guardBox.retain(sources)
             sigintSource.setEventHandler {
                 guardBox.finish(cont)
             }
@@ -499,6 +516,7 @@ struct HeylookCLI {
             }
             sigintSource.resume()
             sigtermSource.resume()
+            stdinSource?.resume()
         }
     }
 
