@@ -29,9 +29,10 @@ public actor CohereCoreMLSpeechModel {
     private static let preemphasis: Float = 0.97
     private static let logZeroGuard: Float = 1.0 / 16_777_216.0  // 2^-24
     private static let normEps: Float = 1e-5
-    private static let chunkSamples: Int = 35 * 16_000
-    private static let splitSearchSamples: Int = 5 * 16_000
+    public static let chunkSamples: Int = 20 * 16_000
+    private static let splitSearchSamples: Int = 4 * 16_000
     private static let splitWindowSamples: Int = 1_600
+    private static let minBisectSamples: Int = 6 * 16_000
 
     private static let languageTokenIDs: [String: Int32] = [
         "ar": 28,
@@ -316,38 +317,32 @@ public actor CohereCoreMLSpeechModel {
             langTokenID,
         ]
 
+        let noSpace = normalizedLang == "ja" || normalizedLang == "zh"
+        let separator = noSpace ? "" : " "
+        let effectiveMaxTokens = max(1, min(maxTokensPerChunk, Self.maxCacheSlots - prompt.count))
+
         var chunkTexts: [String] = []
         var position = 0
         while position < pcm.count {
             try Task.checkCancellation()
             var end = min(position + Self.chunkSamples, pcm.count)
             if end < pcm.count {
-                let searchStart = max(position, end - Self.splitSearchSamples)
+                let searchStart = max(position + Self.splitWindowSamples, end - Self.splitSearchSamples)
                 if searchStart + Self.splitWindowSamples < end {
-                    var bestSplit = end
-                    var bestEnergy = Float.greatestFiniteMagnitude
-                    var idx = searchStart
-                    while idx + Self.splitWindowSamples <= end {
-                        var meanSq: Float = 0
-                        pcm.withUnsafeBufferPointer { buf in
-                            if let base = buf.baseAddress {
-                                vDSP_measqv(base + idx, 1, &meanSq, vDSP_Length(Self.splitWindowSamples))
-                            }
-                        }
-                        if meanSq < bestEnergy {
-                            bestEnergy = meanSq
-                            bestSplit = idx
-                        }
-                        idx += Self.splitWindowSamples
-                    }
-                    end = bestSplit
+                    end = Self.findLowestEnergySplit(
+                        in: pcm,
+                        searchStart: searchStart,
+                        searchEnd: end,
+                        windowSamples: Self.splitWindowSamples
+                    )
                 }
             }
-            let slice = Array(pcm[position..<end])
-            let text = try transcribeSingleWindow(
-                samples: slice,
+            let text = try transcribeRange(
+                pcm: pcm,
+                range: position..<end,
                 prompt: prompt,
-                maxGeneratedTokens: max(1, min(maxTokensPerChunk, Self.maxCacheSlots - prompt.count))
+                maxGeneratedTokens: effectiveMaxTokens,
+                separator: separator
             )
             if !text.isEmpty {
                 chunkTexts.append(text)
@@ -355,18 +350,97 @@ public actor CohereCoreMLSpeechModel {
             position = end
         }
 
-        let noSpace = normalizedLang == "ja" || normalizedLang == "zh"
-        return chunkTexts.joined(separator: noSpace ? "" : " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        return chunkTexts.joined(separator: separator).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Find the midpoint of the lowest-energy `windowSamples` valley inside `searchStart..<searchEnd`.
+    public static func findLowestEnergySplit(
+        in pcm: [Float],
+        searchStart: Int,
+        searchEnd: Int,
+        windowSamples: Int = 1_600
+    ) -> Int {
+        let clampedStart = max(0, min(searchStart, pcm.count))
+        let clampedEnd = max(clampedStart, min(searchEnd, pcm.count))
+        guard windowSamples > 0, clampedStart + windowSamples <= clampedEnd else {
+            return clampedEnd
+        }
+        var bestSplit = clampedEnd
+        var bestEnergy = Float.greatestFiniteMagnitude
+        var idx = clampedStart
+        pcm.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress else { return }
+            while idx + windowSamples <= clampedEnd {
+                var meanSq: Float = 0
+                vDSP_measqv(base + idx, 1, &meanSq, vDSP_Length(windowSamples))
+                if meanSq < bestEnergy {
+                    bestEnergy = meanSq
+                    bestSplit = idx + (windowSamples / 2)
+                }
+                idx += windowSamples
+            }
+        }
+        return max(clampedStart + 1, min(bestSplit, clampedEnd))
+    }
+
+    private func transcribeRange(
+        pcm: [Float],
+        range: Range<Int>,
+        prompt: [Int32],
+        maxGeneratedTokens: Int,
+        separator: String,
+        depth: Int = 0
+    ) throws -> String {
+        let slice = Array(pcm[range])
+        let (text, hitTokenCap) = try transcribeSingleWindow(
+            samples: slice,
+            prompt: prompt,
+            maxGeneratedTokens: maxGeneratedTokens
+        )
+        // Safety net: if a long/dense window hit the 250-token KV cap without EOS, bisect
+        // at the quietest valley in its middle third so the tail is never silently clipped.
+        if hitTokenCap, maxGeneratedTokens >= 32, range.count >= Self.minBisectSamples, depth < 3 {
+            let third = range.count / 3
+            let midSplit = Self.findLowestEnergySplit(
+                in: pcm,
+                searchStart: range.lowerBound + third,
+                searchEnd: range.upperBound - third,
+                windowSamples: Self.splitWindowSamples
+            )
+            if midSplit > range.lowerBound + Self.splitWindowSamples,
+               midSplit < range.upperBound - Self.splitWindowSamples {
+                let left = try transcribeRange(
+                    pcm: pcm,
+                    range: range.lowerBound..<midSplit,
+                    prompt: prompt,
+                    maxGeneratedTokens: maxGeneratedTokens,
+                    separator: separator,
+                    depth: depth + 1
+                )
+                let right = try transcribeRange(
+                    pcm: pcm,
+                    range: midSplit..<range.upperBound,
+                    prompt: prompt,
+                    maxGeneratedTokens: maxGeneratedTokens,
+                    separator: separator,
+                    depth: depth + 1
+                )
+                if left.isEmpty { return right }
+                if right.isEmpty { return left }
+                return "\(left)\(separator)\(right)"
+            }
+        }
+        return text
     }
 
     private func transcribeSingleWindow(
         samples: [Float],
         prompt: [Int32],
         maxGeneratedTokens: Int
-    ) throws -> String {
+    ) throws -> (text: String, hitTokenCap: Bool) {
         try Task.checkCancellation()
         let (melFlat, validMelFrames) = extractNormalizedLogMel(samples: samples)
-        guard validMelFrames > 0 else { return "" }
+        guard validMelFrames > 0 else { return ("", false) }
 
         // Pack mel [1, 128, 3500] Float32 into pre-allocated reusable encoder input tensor
         let melStride = inputFeaturesArr.strides[1].intValue
@@ -444,6 +518,7 @@ public actor CohereCoreMLSpeechModel {
         var generatedTokens: [Int] = []
         generatedTokens.reserveCapacity(64)
 
+        var reachedEOS = false
         for step in 0..<totalSteps {
             try Task.checkCancellation()
             inputIDPtr[0] = currentToken
@@ -471,13 +546,15 @@ public actor CohereCoreMLSpeechModel {
             }
             let nextToken = Self.argmaxFloat32(logits)
             if nextToken == Self.eosTokenID {
+                reachedEOS = true
                 break
             }
             generatedTokens.append(Int(nextToken))
             currentToken = nextToken
         }
 
-        return decodeTokens(generatedTokens)
+        let hitTokenCap = !reachedEOS && generatedTokens.count >= maxGeneratedTokens
+        return (decodeTokens(generatedTokens), hitTokenCap)
     }
 
     // MARK: - Mel-Spectrogram Frontend (CohereAudioFrontend / NeMo Slaney Parity)

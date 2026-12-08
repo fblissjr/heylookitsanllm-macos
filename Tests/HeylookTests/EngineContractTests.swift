@@ -491,4 +491,23 @@ struct EngineContractTests {
         #expect(bonjour.isBonjour == true)
         #expect(bonjour.baseURLString == "http://Studio-Mac.local:8000")
     }
+
+    @Test("CohereCoreMLSpeechModel splits long utterances at the lowest-energy valley inside 20s windows")
+    func testCohereLowestEnergySplitFinder() {
+        #expect(CohereCoreMLSpeechModel.chunkSamples == 20 * 16_000)
+        // Build 4 seconds of loud tone with a 200ms quiet gap at [2.0s, 2.2s]
+        var pcm = [Float](repeating: 0.4, count: 4 * 16_000)
+        let quietStart = 2 * 16_000
+        let quietEnd = quietStart + 3_200
+        for i in quietStart..<quietEnd {
+            pcm[i] = 0.0001
+        }
+        let split = CohereCoreMLSpeechModel.findLowestEnergySplit(
+            in: pcm,
+            searchStart: 16_000,
+            searchEnd: 4 * 16_000,
+            windowSamples: 1_600
+        )
+        #expect(split >= quietStart && split <= quietEnd)
+    }
 }
