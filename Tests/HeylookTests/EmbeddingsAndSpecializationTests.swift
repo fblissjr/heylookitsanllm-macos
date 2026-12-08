@@ -481,4 +481,46 @@ struct EmbeddingsAndSpecializationTests {
         #expect(mel?.frameCount == 98)
         #expect(mel?.features.count == 98 * 128)
     }
+
+    @Test("CoreAIBundleManifest and EngineDescription recognize CoreML ANE cohere_asr_v2 speech bundles and normalize language codes")
+    func testCohereCoreMLANESpeechRecognitionMetadata() throws {
+        let sandbox = try TestTempSandbox(prefix: "heylook_cohere_ane")
+        defer { sandbox.cleanup() }
+        let bundleDir = sandbox.modelsDir.appendingPathComponent("cohere-transcribe-2.0-nano_q8_ane", isDirectory: true)
+        try FileManager.default.createDirectory(at: bundleDir, withIntermediateDirectories: true)
+        let meta = """
+        {
+          "metadata_version": "0.2",
+          "kind": "speech_recognizer",
+          "name": "cohere-transcribe-2.0-nano_q8_ane",
+          "assets": {
+            "encoder": "cohere_encoder.mlmodelc",
+            "decoder_step": "cohere_decoder_cache_external_v3.mlmodelc",
+            "vocab": "vocab.json"
+          },
+          "config": {
+            "architecture": "cohere_asr_v2",
+            "vocab_size": 16384
+          }
+        }
+        """
+        try meta.write(to: bundleDir.appendingPathComponent("metadata.json"), atomically: true, encoding: .utf8)
+
+        let manifest = try CoreAIBundleManifest.inspect(at: bundleDir)
+        #expect(manifest.isSpeechRecognizer == true)
+        #expect(manifest.isCoreMLCohereSpeech == true)
+        #expect(manifest.speechArchitecture == "cohere_asr_v2")
+
+        let desc = EngineDescription(
+            modelID: "cohere-transcribe-2.0-nano_q8_ane",
+            provider: .coreai,
+            modelPath: bundleDir.path,
+            architecture: ProvenanceField(value: "cohere_asr_v2", provenance: .observed, effect: .reload),
+            computePlacement: ProvenanceField(value: .ane, provenance: .observed, effect: .reload, computePlacement: .ane)
+        )
+        #expect(desc.isSpeechRecognizer == true)
+        #expect(CohereCoreMLSpeechModel.normalizeLanguageCode("en-US") == "en")
+        #expect(CohereCoreMLSpeechModel.normalizeLanguageCode("AUTO") == "auto")
+        #expect(CohereCoreMLSpeechModel.normalizeLanguageCode("ja_JP") == "ja")
+    }
 }

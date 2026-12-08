@@ -33,6 +33,11 @@ public struct CoreAIBundleManifest: Codable, Sendable, Equatable {
         kind.lowercased() == "speech_recognizer" || speechArchitecture != nil
     }
 
+    public var isCoreMLCohereSpeech: Bool {
+        guard isSpeechRecognizer, let arch = speechArchitecture?.lowercased() else { return false }
+        return arch == "cohere_asr_v2" || arch == "cohere_asr"
+    }
+
     public init(
         name: String,
         kind: String = "llm",

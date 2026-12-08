@@ -645,21 +645,26 @@ public actor ComputeScheduler {
         var defaultModel: String?
         var backend = "unavailable"
 
-        #if canImport(CoreAISpeech)
-        let coreAISpeechModels = explicitASRs.filter { desc in
+        let nativeSpeechModels = explicitASRs.filter { desc in
             guard let manifest = try? CoreAIBundleManifest.inspect(at: URL(fileURLWithPath: desc.modelPath)) else {
                 return false
             }
+            if manifest.isCoreMLCohereSpeech {
+                return true
+            }
+            #if canImport(CoreAISpeech)
             return manifest.isSpeechRecognizer
+            #else
+            return false
+            #endif
         }
-        for m in coreAISpeechModels {
+        for m in nativeSpeechModels {
             availableIDs.append(m.modelID)
         }
-        if let first = coreAISpeechModels.first {
+        if let first = nativeSpeechModels.first {
             defaultModel = first.modelID
             backend = "coreai_speech"
         }
-        #endif
 
         if SpeechTranscriptionService.isSystemSpeechAvailable {
             if !availableIDs.contains(SpeechTranscriptionService.systemSpeechModelID) {
@@ -710,15 +715,19 @@ public actor ComputeScheduler {
             .filter { $0.supportsAudio.value || $0.tags.contains("asr") || $0.tags.contains("speech") }
             .sorted { $0.modelID.localizedStandardCompare($1.modelID) == .orderedAscending }
 
-        #if canImport(CoreAISpeech)
         for desc in explicitASRs {
             if let manifest = try? CoreAIBundleManifest.inspect(at: URL(fileURLWithPath: desc.modelPath)),
-               manifest.isSpeechRecognizer,
                let provider = providers[desc.modelID] as? CoreAIProvider {
-                return (provider, true)
+                if manifest.isCoreMLCohereSpeech {
+                    return (provider, true)
+                }
+                #if canImport(CoreAISpeech)
+                if manifest.isSpeechRecognizer {
+                    return (provider, true)
+                }
+                #endif
             }
         }
-        #endif
 
         if SpeechTranscriptionService.isSystemSpeechAvailable {
             let sysID = SpeechTranscriptionService.systemSpeechModelID

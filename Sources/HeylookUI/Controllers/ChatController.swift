@@ -1882,6 +1882,8 @@ public final class ChatController {
             switch chosenModel.architecture.value.lowercased() {
             case "parakeet_tdt":
                 activeASRBackendLabel = "Parakeet TDT (ANE)"
+            case "cohere_asr_v2", "cohere_asr":
+                activeASRBackendLabel = "Cohere Transcribe 2 (ANE)"
             case "whisper":
                 activeASRBackendLabel = "Whisper (ANE)"
             case "apple_speech_transcriber":

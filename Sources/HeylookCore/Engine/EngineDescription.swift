@@ -368,6 +368,8 @@ public struct EngineDescription: Codable, Identifiable, Sendable, Equatable {
         let arch = architecture.value.lowercased()
         if arch == "whisper"
             || arch == "parakeet_tdt"
+            || arch == "cohere_asr_v2"
+            || arch == "cohere_asr"
             || arch == "speech_recognizer"
             || arch == "apple_speech_transcriber" {
             return true

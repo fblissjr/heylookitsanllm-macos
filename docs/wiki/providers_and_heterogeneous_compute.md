@@ -73,6 +73,6 @@ Built under `HEYLOOK_ENABLE_NATIVE_MLX=1` (`mlx-swift`, `mlx-swift-lm`, `swift-t
 
 ## 3.6 `CoreAIProvider` & `SpeechTranscriptionService`
 
-- **`SpeechTranscriptionService`** (`Sources/HeylookEngines/Speech/SpeechTranscriptionService.swift`): Decouples on-device ANE speech recognition from the LLM generation queue, dispatching `CoreAISpeech.SpeechRecognitionModel` (Parakeet TDT / Whisper bundles) and Apple's `SpeechAnalyzer` / `SpeechTranscriber` behind availability checks.
+- **`SpeechTranscriptionService`** (`Sources/HeylookEngines/Speech/SpeechTranscriptionService.swift` + `CohereCoreMLSpeechModel.swift`): Decouples on-device ANE speech recognition from the LLM generation queue, dispatching pure-Swift CoreML ANE Cohere Transcribe 2.0 / 2.0 Nano bundles (`cohere_asr_v2` `.mlmodelc` with Accelerate Slaney log-mel + external KV-cached GQA decoder), `CoreAISpeech.SpeechRecognitionModel` (Parakeet TDT / Whisper `.aimodel` bundles), and Apple's `SpeechAnalyzer` / `SpeechTranscriber`.
 - **RIFF Subchunk Walking (`decodeRIFFChunksMonoPCM`)**: Walks WAV headers chunk-by-chunk rather than assuming a 44-byte header, safely skipping `FLLR`, `JUNK`, `LIST`, or metadata subchunks to reach exact `fmt ` and `data` audio payloads before 16 kHz mono resampling.
 - **`CoreAIProvider`**: Executes `.aimodel` bundles under `HEYLOOK_ENABLE_COREAI=1` on ANE/CoreML and delegates audio transcription requests directly to `SpeechTranscriptionService`.
