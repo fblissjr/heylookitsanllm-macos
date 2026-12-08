@@ -44,6 +44,8 @@ Before modifying a subsystem, read the corresponding wiki page from `docs/wiki/`
   - `swift test`
   - Sandboxed test execution (when `/var/folders` module cache is restricted):
     `GIT_CONFIG_GLOBAL=/dev/null TMPDIR=/tmp CLANG_MODULE_CACHE_PATH=/tmp/clang-cache swift test --disable-sandbox --scratch-path /tmp/heylook-build --cache-path /tmp/heylook-spm-cache -Xswiftc -module-cache-path -Xswiftc /tmp/swift-module-cache`
+- Live smoke probes against real checkpoints (builds `heylook-cli` with native MLX, serves on a free port with an isolated store, and tags each probe with its `PARITY_EXECUTION_PLAN.md` item; probe names: `./scripts/live_smoke.sh --build none --list`):
+  - `./scripts/live_smoke.sh [--build swiftpm|xcode|none] [--model <id>]... [--only <probe,...>] [--report <path>]`
 - CLI commands:
   - `swift run heylook-cli doctor`
   - `swift run heylook-cli status`
