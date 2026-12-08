@@ -71,6 +71,10 @@ public struct ANESpeechTranscriptionResult: Sendable, Equatable, Codable {
 /// no real speech runtime or compiled weights are available; never fabricates or echoes audio markers.
 public actor SpeechTranscriptionService {
     public static let systemSpeechModelID = "apple-speech-transcriber"
+    /// RMS floor (~ -80 dBFS) below which near-digital silence is suppressed so autoregressive
+    /// decoders never emit phantom filler tokens on muted mic clicks, while still exercising
+    /// 1-step ANE execution during `load?warm=true` warmup calls.
+    public static let silenceRMSThreshold: Float = 1e-4
 
     public static var isSystemSpeechAvailable: Bool {
         SpeechTranscriber.isAvailable
@@ -199,9 +203,15 @@ public actor SpeechTranscriptionService {
                 )
             }
             do {
-                let text = try await cohereModel.transcribe(pcm: samples, languageHint: languageHint)
+                let isNearSilence = stats.rmsEnergy < Self.silenceRMSThreshold
+                let text = try await cohereModel.transcribe(
+                    pcm: samples,
+                    languageHint: languageHint,
+                    maxTokensPerChunk: isNearSilence ? 1 : 250
+                )
+                let cleaned = isNearSilence ? "" : text.trimmingCharacters(in: .whitespacesAndNewlines)
                 return ANESpeechTranscriptionResult(
-                    text: text.trimmingCharacters(in: .whitespacesAndNewlines),
+                    text: cleaned,
                     durationSeconds: stats.durationSeconds,
                     sampleRateHz: targetRate,
                     rmsEnergy: stats.rmsEnergy,
@@ -210,6 +220,8 @@ public actor SpeechTranscriptionService {
                     backend: "coreml_cohere_ane",
                     modelID: modelID
                 )
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
                 throw ProviderExecutionError.runtimeUnavailable(
                     modelID: modelID,
@@ -459,7 +471,7 @@ public actor SpeechTranscriptionService {
         var meanSq: Float = 0
         vDSP_measqv(samples, 1, &meanSq, vDSP_Length(samples.count))
         let rms = meanSq.squareRoot()
-        let melFramesCount = ANECoreMLRuntime.computeAudioLogMel(samples: samples).count
+        let melFramesCount = samples.count / max(1, sampleRate / 100)
         return (duration, rms, melFramesCount)
     }
 

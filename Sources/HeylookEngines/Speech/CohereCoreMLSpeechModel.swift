@@ -66,6 +66,92 @@ public actor CohereCoreMLSpeechModel {
         }
     }
 
+    private final class EncoderFeatureProvider: NSObject, MLFeatureProvider {
+        let inputFeaturesValue: MLFeatureValue
+        let featureLengthValue: MLFeatureValue
+        let featureNames: Set<String> = ["input_features", "feature_length"]
+
+        init(inputFeatures: MLMultiArray, featureLength: MLMultiArray) {
+            self.inputFeaturesValue = MLFeatureValue(multiArray: inputFeatures)
+            self.featureLengthValue = MLFeatureValue(multiArray: featureLength)
+        }
+
+        func featureValue(for featureName: String) -> MLFeatureValue? {
+            switch featureName {
+            case "input_features": return inputFeaturesValue
+            case "feature_length": return featureLengthValue
+            default: return nil
+            }
+        }
+    }
+
+    private final class DecoderFeatureProvider: NSObject, MLFeatureProvider {
+        let inputIDValue: MLFeatureValue
+        let positionIDValue: MLFeatureValue
+        let encoderHiddenValue: MLFeatureValue
+        let crossMaskValue: MLFeatureValue
+        let selfMaskValue: MLFeatureValue
+        var kValues: [MLFeatureValue]
+        var vValues: [MLFeatureValue]
+        let featureNames: Set<String>
+
+        init(
+            inputID: MLMultiArray,
+            positionID: MLMultiArray,
+            encoderHidden: MLMultiArray,
+            crossMask: MLMultiArray,
+            selfMask: MLMultiArray,
+            kCaches: [MLMultiArray],
+            vCaches: [MLMultiArray]
+        ) {
+            self.inputIDValue = MLFeatureValue(multiArray: inputID)
+            self.positionIDValue = MLFeatureValue(multiArray: positionID)
+            self.encoderHiddenValue = MLFeatureValue(multiArray: encoderHidden)
+            self.crossMaskValue = MLFeatureValue(multiArray: crossMask)
+            self.selfMaskValue = MLFeatureValue(multiArray: selfMask)
+            self.kValues = kCaches.map { MLFeatureValue(multiArray: $0) }
+            self.vValues = vCaches.map { MLFeatureValue(multiArray: $0) }
+            var names: Set<String> = [
+                "input_id",
+                "position_id",
+                "encoder_hidden_states",
+                "cross_attention_mask",
+                "attention_mask",
+            ]
+            for i in 0..<kCaches.count {
+                names.insert("k_cache_\(i)")
+                names.insert("v_cache_\(i)")
+            }
+            self.featureNames = names
+        }
+
+        func featureValue(for featureName: String) -> MLFeatureValue? {
+            switch featureName {
+            case "input_id": return inputIDValue
+            case "position_id": return positionIDValue
+            case "encoder_hidden_states": return encoderHiddenValue
+            case "cross_attention_mask": return crossMaskValue
+            case "attention_mask": return selfMaskValue
+            case "k_cache_0": return kValues.count > 0 ? kValues[0] : nil
+            case "v_cache_0": return vValues.count > 0 ? vValues[0] : nil
+            case "k_cache_1": return kValues.count > 1 ? kValues[1] : nil
+            case "v_cache_1": return vValues.count > 1 ? vValues[1] : nil
+            case "k_cache_2": return kValues.count > 2 ? kValues[2] : nil
+            case "v_cache_2": return vValues.count > 2 ? vValues[2] : nil
+            case "k_cache_3": return kValues.count > 3 ? kValues[3] : nil
+            case "v_cache_3": return vValues.count > 3 ? vValues[3] : nil
+            default:
+                if featureName.hasPrefix("k_cache_"), let idx = Int(featureName.dropFirst(8)), idx >= 0, idx < kValues.count {
+                    return kValues[idx]
+                }
+                if featureName.hasPrefix("v_cache_"), let idx = Int(featureName.dropFirst(8)), idx >= 0, idx < vValues.count {
+                    return vValues[idx]
+                }
+                return nil
+            }
+        }
+    }
+
     private let encoderModel: MLModel
     private let decoderModel: MLModel
     private let vocabPieces: [String]
@@ -75,6 +161,19 @@ public actor CohereCoreMLSpeechModel {
     private let stftWindow: [Float]
     private let melFilterbank: [Float]  // [128 * 257] row-major
     private let fftBox: FFTSetupBox
+
+    // Pre-allocated reusable CoreML input tensors (actor-isolated: single active call at a time)
+    private let inputFeaturesArr: MLMultiArray
+    private let featureLengthArr: MLMultiArray
+    private let encoderProvider: EncoderFeatureProvider
+    private let crossMaskArr: MLMultiArray
+    private let selfMaskArr: MLMultiArray
+    private let inputIDArr: MLMultiArray
+    private let positionIDArr: MLMultiArray
+    private let zeroKCaches: [MLMultiArray]
+    private let zeroVCaches: [MLMultiArray]
+    private let kOutNames: [String]
+    private let vOutNames: [String]
 
     public enum LoadError: Error, LocalizedError {
         case missingAsset(String)
@@ -152,6 +251,48 @@ public actor CohereCoreMLSpeechModel {
         self.melFilterbank = Self.buildSlaneyMelFilterbank()
 
         self.fftBox = try FFTSetupBox(log2n: vDSP_Length(9))
+
+        let inFeat = try MLMultiArray(
+            shape: [1, NSNumber(value: Self.numMelBins), NSNumber(value: Self.maxMelFrames)],
+            dataType: .float32
+        )
+        let featLen = try MLMultiArray(shape: [1], dataType: .int32)
+        self.inputFeaturesArr = inFeat
+        self.featureLengthArr = featLen
+        self.encoderProvider = EncoderFeatureProvider(inputFeatures: inFeat, featureLength: featLen)
+        self.crossMaskArr = try MLMultiArray(
+            shape: [1, 1, 1, NSNumber(value: Self.maxEncoderFrames)],
+            dataType: .float16
+        )
+        self.selfMaskArr = try MLMultiArray(
+            shape: [1, 1, 1, NSNumber(value: Self.maxCacheSlots)],
+            dataType: .float16
+        )
+        self.inputIDArr = try MLMultiArray(shape: [1, 1], dataType: .int32)
+        self.positionIDArr = try MLMultiArray(shape: [1, 1], dataType: .int32)
+
+        let cacheShape: [NSNumber] = [
+            1,
+            NSNumber(value: kvHeads),
+            NSNumber(value: Self.maxCacheSlots),
+            NSNumber(value: hDim),
+        ]
+        var initK: [MLMultiArray] = []
+        var initV: [MLMultiArray] = []
+        initK.reserveCapacity(layers)
+        initV.reserveCapacity(layers)
+        for _ in 0..<layers {
+            let kArr = try MLMultiArray(shape: cacheShape, dataType: .float16)
+            let vArr = try MLMultiArray(shape: cacheShape, dataType: .float16)
+            Self.zeroFloat16Array(kArr)
+            Self.zeroFloat16Array(vArr)
+            initK.append(kArr)
+            initV.append(vArr)
+        }
+        self.zeroKCaches = initK
+        self.zeroVCaches = initV
+        self.kOutNames = (0..<layers).map { "k_cache_\($0)_out" }
+        self.vOutNames = (0..<layers).map { "v_cache_\($0)_out" }
     }
 
     /// Transcribe 16 kHz mono Float32 PCM samples on the Apple Neural Engine.
@@ -178,6 +319,7 @@ public actor CohereCoreMLSpeechModel {
         var chunkTexts: [String] = []
         var position = 0
         while position < pcm.count {
+            try Task.checkCancellation()
             var end = min(position + Self.chunkSamples, pcm.count)
             if end < pcm.count {
                 let searchStart = max(position, end - Self.splitSearchSamples)
@@ -222,17 +364,14 @@ public actor CohereCoreMLSpeechModel {
         prompt: [Int32],
         maxGeneratedTokens: Int
     ) throws -> String {
+        try Task.checkCancellation()
         let (melFlat, validMelFrames) = extractNormalizedLogMel(samples: samples)
         guard validMelFrames > 0 else { return "" }
 
-        // Pack mel [1, 128, 3500] Float32 and feature_length [1] Int32
-        let inputFeatures = try MLMultiArray(
-            shape: [1, NSNumber(value: Self.numMelBins), NSNumber(value: Self.maxMelFrames)],
-            dataType: .float32
-        )
-        let melStride = inputFeatures.strides[1].intValue
-        let frameStride = inputFeatures.strides[2].intValue
-        let dstPtr = inputFeatures.dataPointer.assumingMemoryBound(to: Float.self)
+        // Pack mel [1, 128, 3500] Float32 into pre-allocated reusable encoder input tensor
+        let melStride = inputFeaturesArr.strides[1].intValue
+        let frameStride = inputFeaturesArr.strides[2].intValue
+        let dstPtr = inputFeaturesArr.dataPointer.assumingMemoryBound(to: Float.self)
         let totalAllocated = Self.numMelBins * melStride
         memset(dstPtr, 0, totalAllocated * MemoryLayout<Float>.size)
 
@@ -257,14 +396,10 @@ public actor CohereCoreMLSpeechModel {
             }
         }
 
-        let featureLength = try MLMultiArray(shape: [1], dataType: .int32)
-        featureLength.dataPointer.assumingMemoryBound(to: Int32.self)[0] = Int32(validMelFrames)
+        featureLengthArr.dataPointer.assumingMemoryBound(to: Int32.self)[0] = Int32(validMelFrames)
 
-        let encProvider = try MLDictionaryFeatureProvider(dictionary: [
-            "input_features": MLFeatureValue(multiArray: inputFeatures),
-            "feature_length": MLFeatureValue(multiArray: featureLength),
-        ])
-        let encOut = try encoderModel.prediction(from: encProvider)
+        try Task.checkCancellation()
+        let encOut = try encoderModel.prediction(from: encoderProvider)
         guard let encoderHidden = encOut.featureValue(for: "hidden_states")?.multiArrayValue else {
             throw LoadError.coreMLFailure("Cohere CoreML encoder did not return 'hidden_states'")
         }
@@ -276,91 +411,54 @@ public actor CohereCoreMLSpeechModel {
         }
         validEncFrames = max(1, min(validEncFrames, Self.maxEncoderFrames))
 
-        // Build cross_attention_mask [1, 1, 1, 438] Float16
-        let crossMask = try MLMultiArray(
-            shape: [1, 1, 1, NSNumber(value: Self.maxEncoderFrames)],
-            dataType: .float16
-        )
-        let crossPtr = crossMask.dataPointer.assumingMemoryBound(to: Float16.self)
-        let crossStep = crossMask.strides[3].intValue
+        // Populate pre-allocated cross_attention_mask [1, 1, 1, 438] Float16
+        let crossPtr = crossMaskArr.dataPointer.assumingMemoryBound(to: Float16.self)
+        let crossStep = crossMaskArr.strides[3].intValue
         let negInfMask = Float16(-10_000.0)
         for i in 0..<Self.maxEncoderFrames {
             crossPtr[i * crossStep] = i < validEncFrames ? Float16(0.0) : negInfMask
         }
 
-        // Build causal self-attention mask [1, 1, 1, 256] Float16 (updated O(1) per step)
-        let selfMask = try MLMultiArray(
-            shape: [1, 1, 1, NSNumber(value: Self.maxCacheSlots)],
-            dataType: .float16
-        )
-        let selfPtr = selfMask.dataPointer.assumingMemoryBound(to: Float16.self)
-        let selfStep = selfMask.strides[3].intValue
+        // Reset pre-allocated causal self-attention mask [1, 1, 1, 256] Float16 (updated O(1) per step)
+        let selfPtr = selfMaskArr.dataPointer.assumingMemoryBound(to: Float16.self)
+        let selfStep = selfMaskArr.strides[3].intValue
         for i in 0..<Self.maxCacheSlots {
             selfPtr[i * selfStep] = negInfMask
         }
 
-        // Allocate initial zeroed external KV caches [1, numKVHeads, 256, headDim] Float16
-        let cacheShape: [NSNumber] = [
-            1,
-            NSNumber(value: numKVHeads),
-            NSNumber(value: Self.maxCacheSlots),
-            NSNumber(value: headDim),
-        ]
-        var kCaches: [MLMultiArray] = []
-        var vCaches: [MLMultiArray] = []
-        kCaches.reserveCapacity(numDecoderLayers)
-        vCaches.reserveCapacity(numDecoderLayers)
-        for _ in 0..<numDecoderLayers {
-            let kArr = try MLMultiArray(shape: cacheShape, dataType: .float16)
-            let vArr = try MLMultiArray(shape: cacheShape, dataType: .float16)
-            Self.zeroFloat16Array(kArr)
-            Self.zeroFloat16Array(vArr)
-            kCaches.append(kArr)
-            vCaches.append(vArr)
-        }
-
-        let inputIDArr = try MLMultiArray(shape: [1, 1], dataType: .int32)
-        let positionIDArr = try MLMultiArray(shape: [1, 1], dataType: .int32)
         let inputIDPtr = inputIDArr.dataPointer.assumingMemoryBound(to: Int32.self)
         let positionIDPtr = positionIDArr.dataPointer.assumingMemoryBound(to: Int32.self)
+
+        let decProvider = DecoderFeatureProvider(
+            inputID: inputIDArr,
+            positionID: positionIDArr,
+            encoderHidden: encoderHidden,
+            crossMask: crossMaskArr,
+            selfMask: selfMaskArr,
+            kCaches: zeroKCaches,
+            vCaches: zeroVCaches
+        )
 
         let totalSteps = min(Self.maxCacheSlots, prompt.count + maxGeneratedTokens)
         var currentToken = prompt[0]
         var generatedTokens: [Int] = []
         generatedTokens.reserveCapacity(64)
 
-        let kInNames = (0..<numDecoderLayers).map { "k_cache_\($0)" }
-        let vInNames = (0..<numDecoderLayers).map { "v_cache_\($0)" }
-        let kOutNames = (0..<numDecoderLayers).map { "k_cache_\($0)_out" }
-        let vOutNames = (0..<numDecoderLayers).map { "v_cache_\($0)_out" }
-
         for step in 0..<totalSteps {
+            try Task.checkCancellation()
             inputIDPtr[0] = currentToken
             positionIDPtr[0] = Int32(step)
             selfPtr[step * selfStep] = Float16(0.0)
 
-            var dict: [String: Any] = [
-                "input_id": MLFeatureValue(multiArray: inputIDArr),
-                "position_id": MLFeatureValue(multiArray: positionIDArr),
-                "encoder_hidden_states": MLFeatureValue(multiArray: encoderHidden),
-                "cross_attention_mask": MLFeatureValue(multiArray: crossMask),
-                "attention_mask": MLFeatureValue(multiArray: selfMask),
-            ]
-            for layer in 0..<numDecoderLayers {
-                dict[kInNames[layer]] = MLFeatureValue(multiArray: kCaches[layer])
-                dict[vInNames[layer]] = MLFeatureValue(multiArray: vCaches[layer])
-            }
-
-            let decProvider = try MLDictionaryFeatureProvider(dictionary: dict)
             let decOut = try decoderModel.prediction(from: decProvider)
 
             for layer in 0..<numDecoderLayers {
-                guard let nextK = decOut.featureValue(for: kOutNames[layer])?.multiArrayValue,
-                      let nextV = decOut.featureValue(for: vOutNames[layer])?.multiArrayValue else {
+                guard let nextKVal = decOut.featureValue(for: kOutNames[layer]),
+                      let nextVVal = decOut.featureValue(for: vOutNames[layer]) else {
                     throw LoadError.coreMLFailure("Cohere CoreML decoder missing KV output for layer \(layer)")
                 }
-                kCaches[layer] = nextK
-                vCaches[layer] = nextV
+                decProvider.kValues[layer] = nextKVal
+                decProvider.vValues[layer] = nextVVal
             }
 
             if step < prompt.count - 1 {

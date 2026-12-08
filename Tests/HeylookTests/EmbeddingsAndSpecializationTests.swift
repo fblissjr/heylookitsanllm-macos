@@ -522,5 +522,6 @@ struct EmbeddingsAndSpecializationTests {
         #expect(CohereCoreMLSpeechModel.normalizeLanguageCode("en-US") == "en")
         #expect(CohereCoreMLSpeechModel.normalizeLanguageCode("AUTO") == "auto")
         #expect(CohereCoreMLSpeechModel.normalizeLanguageCode("ja_JP") == "ja")
+        #expect(SpeechTranscriptionService.silenceRMSThreshold > 0 && SpeechTranscriptionService.silenceRMSThreshold < 1e-3)
     }
 }

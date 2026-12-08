@@ -1076,16 +1076,38 @@ public actor WorkbenchService: WorkbenchBackend {
         return error
     }
 
-    public func transcribeAudio(_ request: AudioTranscriptionRequest, requestID _: String) async throws -> [String: JSONValue] {
+    public func transcribeAudio(_ request: AudioTranscriptionRequest, requestID: String) async throws -> [String: JSONValue] {
         guard let wavData = Data(base64Encoded: request.audioBase64), !wavData.isEmpty else {
             throw WorkbenchError.badRequest("audio_base64 must be non-empty valid base64 WAV audio")
         }
-        do {
-            let asr = try await scheduler.transcribeVoice(
+        let execID = registry.register(
+            requestID: requestID,
+            conversationID: nil,
+            modelID: request.model ?? "asr"
+        )
+        let schedulerRef = self.scheduler
+        let langHint = request.languageHint ?? "en"
+        let preferredModel = request.model
+        let runnerTask = Task<ANESpeechTranscriptionResult, Error> {
+            try Task.checkCancellation()
+            let asr = try await schedulerRef.transcribeVoice(
                 wavData: wavData,
-                languageHint: request.languageHint ?? "en",
-                preferredASRModelID: request.model
+                languageHint: langHint,
+                preferredASRModelID: preferredModel
             )
+            try Task.checkCancellation()
+            return asr
+        }
+        registry.addCancelHandler(for: requestID, executionID: execID) {
+            runnerTask.cancel()
+        }
+        defer { registry.finish(requestID: requestID, executionID: execID) }
+
+        do {
+            let asr = try await runnerTask.value
+            if registry.state(for: requestID).isAborted {
+                throw WorkbenchError.conflict(code: "cancelled", message: "Transcription request '\(requestID)' was cancelled")
+            }
             return [
                 "text": .string(asr.text),
                 "model": .string(asr.modelID),
@@ -1093,6 +1115,10 @@ public actor WorkbenchService: WorkbenchBackend {
                 "compute_placement": .string(asr.computePlacement.rawValue),
                 "duration_seconds": .double(asr.durationSeconds),
             ]
+        } catch is CancellationError {
+            throw WorkbenchError.conflict(code: "cancelled", message: "Transcription request '\(requestID)' was cancelled")
+        } catch let err as WorkbenchError {
+            throw err
         } catch {
             throw Self.mapASRError(error)
         }
