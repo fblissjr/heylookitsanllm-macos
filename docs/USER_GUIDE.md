@@ -134,7 +134,7 @@ Organized into three mode tabs (`Compare | Embedding Lab | Media Corpus (mbed)`)
    - Optional local corpus indexing (`FolderWatcher` + `IndexCoordinator`) supporting text, source code, multi-page PDFs (`PDFKit`), images, `30s` audio windows, and `32s`/`16s`-stride video indexing with instant cosine retrieval.
 
 ### Surface 5 (`⌘5`): Models (`ModelsInspectorSurface`)
-- **Watch Folders (`heylook.toml [scan]`)**: Add/remove directories and rescan MLX, GGUF, CoreAI `.aimodel`, and ANE speech recognizer bundles. When no models are registered, the empty state points cleanly to Watch Folders or Bonjour peer pairing without injecting synthetic fixtures.
+- **Watch Folders (`heylook.toml [scan]`)**: Add/remove directories and rescan MLX, GGUF, CoreAI `.aimodel`, and CoreML `.mlmodelc` ANE speech recognizer bundles (including Parakeet TDT and Cohere Transcribe 2.0 Nano). When no models are registered, the empty state points cleanly to Watch Folders or Bonjour peer pairing without injecting synthetic fixtures.
 - **Model Rows & Live RAM Fit**: Shows provider, architecture, quantization, compute placement, live `RAMFitCalculator` headroom badges (`24.0 GiB` thin-headroom warning; hard fail on MLX GPU working-set overrun vs warning on GGUF), and yellow `stale_reload_fields` warnings with a one-click **`Reload now`**.
 - **Schema-Driven Model Config Editor (`ModelConfigEditorSheet`)**:
   - Dynamically renders fields from `/v1/admin/model-options` (`ProviderConfigSchema`), grouped into **`Applies immediately`**, **`Requires reload`**, **`Advanced`**, and **`Fixed for this process`**.
