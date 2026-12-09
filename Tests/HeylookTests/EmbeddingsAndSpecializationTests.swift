@@ -524,4 +524,78 @@ struct EmbeddingsAndSpecializationTests {
         #expect(CohereCoreMLSpeechModel.normalizeLanguageCode("ja_JP") == "ja")
         #expect(SpeechTranscriptionService.silenceRMSThreshold > 0 && SpeechTranscriptionService.silenceRMSThreshold < 1e-3)
     }
+
+    @Test("CoreAIProvider.preload validates CoreML ANE embedding bundles and HybridLocalEmbeddingEngine enforces 1024-token 400 limit")
+    func testCoreAIANEEmbeddingPreloadAndTokenLimit() async throws {
+        let sandbox = try TestTempSandbox(prefix: "heylook_ane_emb")
+        defer { sandbox.cleanup() }
+        let bundleDir = sandbox.modelsDir.appendingPathComponent("embeddinggemma-2-ane", isDirectory: true)
+        let coremlDir = bundleDir.appendingPathComponent("coreml", isDirectory: true)
+        try FileManager.default.createDirectory(at: coremlDir, withIntermediateDirectories: true)
+
+        let cfg = """
+        {
+          "model_type": "embedding_gemma2",
+          "text_config": {"hidden_size": 512, "num_hidden_layers": 24},
+          "vision_config": {"default_output_length": 280},
+          "audio_config": {"hidden_size": 512}
+        }
+        """
+        try cfg.write(to: bundleDir.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+        let tok = """
+        {
+          "model": {
+            "vocab": {
+              "<pad>": 0, "<eos>": 1, "<bos>": 2, "<unk>": 3,
+              "▁a": 4, "a": 5
+            }
+          }
+        }
+        """
+        try tok.write(to: bundleDir.appendingPathComponent("tokenizer.json"), atomically: true, encoding: .utf8)
+
+        let desc = EngineDescription(
+            modelID: "embeddinggemma-2-ane",
+            provider: .coreai,
+            modelPath: bundleDir.path,
+            architecture: ProvenanceField(value: "embedding_gemma2", provenance: .derived, effect: .reload),
+            computePlacement: ProvenanceField(value: .ane, provenance: .configured, effect: .reload, computePlacement: .ane),
+            supportsVision: ProvenanceField(value: true, provenance: .derived, effect: .reload),
+            supportsAudio: ProvenanceField(value: true, provenance: .derived, effect: .reload),
+            supportsEmbeddings: ProvenanceField(value: true, provenance: .derived, effect: .reload)
+        )
+        let providerMissing = CoreAIProvider(description: desc)
+        do {
+            try await providerMissing.preload()
+            Issue.record("Expected checkpointNotFound when EmbeddingGemma2TextANE.mlmodelc is absent")
+        } catch let err as ProviderExecutionError {
+            if case .checkpointNotFound = err {
+                // expected
+            } else {
+                Issue.record("Expected checkpointNotFound, got \(err)")
+            }
+        }
+
+        // Create TextANE bundle only -> preload succeeds, modalities = ["text"], >1024 tokens throws 400
+        let textBundle = coremlDir.appendingPathComponent("EmbeddingGemma2TextANE.mlmodelc", isDirectory: true)
+        try FileManager.default.createDirectory(at: textBundle, withIntermediateDirectories: true)
+        try Data([0x01]).write(to: textBundle.appendingPathComponent("coremldata.bin"))
+        let providerPresent = CoreAIProvider(description: desc)
+        try await providerPresent.preload()
+        let describedAfterLoad = await providerPresent.describe()
+        #expect(describedAfterLoad.isLoaded == true)
+
+        let engine = HybridLocalEmbeddingEngine(checkpointURL: bundleDir, computeOptions: .allNeuralEngine)
+        #expect(engine.effectiveMaxInputTokens == 1_024)
+        #expect(engine.supportedModalities == ["text"])
+
+        // 1,100 single-character tokens exceeds 1,024 ANE bucket limit -> typed 400 (not 503)
+        let longText = String(repeating: "a ", count: 1_100)
+        do {
+            _ = try await engine.embedBatch([EmbeddingInput(parts: [.text(longText)], promptName: nil)], dimensions: 768)
+            Issue.record("Expected 400 EmbeddingValidationError.invalidInput for >1024 tokens")
+        } catch let valErr as EmbeddingValidationError {
+            #expect(valErr.statusCode == 400)
+        }
+    }
 }

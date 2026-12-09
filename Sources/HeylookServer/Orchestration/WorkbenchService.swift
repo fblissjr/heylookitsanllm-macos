@@ -276,12 +276,26 @@ public actor WorkbenchService: WorkbenchBackend {
         do {
             if desc.supportsEmbeddings.value {
                 let resolved = try resolveEmbeddingEngine(for: desc)
+                let warmVisionPNG = Self.makeWarmupVisionPNG()
+                let shouldWarmVision = desc.supportsVision.value && (
+                    (resolved.engine as? HybridLocalEmbeddingEngine)?.hasCompiledANEVision ?? true
+                )
+                let runWarm: @Sendable () async throws -> Void = {
+                    _ = try await resolved.engine.embedResult([.text("hi", promptName: nil)], dimensions: nil)
+                    if shouldWarmVision, let png = warmVisionPNG {
+                        let imageInput = EmbeddingInput(
+                            parts: [.media(kind: .image, mimeType: "image/png", data: png)],
+                            promptName: nil
+                        )
+                        _ = try await resolved.engine.embedResult([imageInput], dimensions: nil)
+                    }
+                }
                 if resolved.usesGPU {
-                    _ = try await scheduler.withGPUEmbeddingLease {
-                        try await resolved.engine.embedResult([.text("hi", promptName: nil)], dimensions: nil)
+                    try await scheduler.withGPUEmbeddingLease {
+                        try await runWarm()
                     }
                 } else {
-                    _ = try await resolved.engine.embedResult([.text("hi", promptName: nil)], dimensions: nil)
+                    try await runWarm()
                 }
             } else {
                 try await scheduler.withComputeLease(for: id) {
@@ -380,6 +394,9 @@ public actor WorkbenchService: WorkbenchBackend {
         }
 
         loadedTemplateTexts.removeValue(forKey: id)
+        if let emb = cachedEmbeddingEnginesByModel.removeValue(forKey: id) {
+            await emb.unload()
+        }
         try await scheduler.tryUnloadModel(id)
 
         // Rebuild provider instance with fresh disk/sidecar config if updated
@@ -441,6 +458,9 @@ public actor WorkbenchService: WorkbenchBackend {
         }
         let wasLoaded = desc.isLoaded
         loadedTemplateTexts.removeValue(forKey: id)
+        if let emb = cachedEmbeddingEnginesByModel.removeValue(forKey: id) {
+            await emb.unload()
+        }
         try await scheduler.tryUnloadModel(id)
         return ModelUnloadResult(
             status: wasLoaded ? "unloaded" : "not_loaded",
@@ -1407,7 +1427,8 @@ public actor WorkbenchService: WorkbenchBackend {
         guard desc.supportsEmbeddings.value else {
             throw WorkbenchError.badRequest("Model '\(desc.modelID)' does not support embeddings")
         }
-        let usesGPU = desc.provider == .gguf || desc.provider == .mlx || !desc.computePlacement.value.runsOnNeuralEngineLane
+        let runsOnANE = desc.provider == .coreai || desc.computePlacement.value.runsOnNeuralEngineLane
+        let usesGPU = desc.provider == .gguf || !runsOnANE
         if let cached = cachedEmbeddingEnginesByModel[desc.modelID] {
             return (cached, usesGPU)
         }
@@ -1433,12 +1454,25 @@ public actor WorkbenchService: WorkbenchBackend {
             #endif
         }
         let dirURL = HeylookConfig.resolveModelDirectoryURL(from: desc.modelPath)
+        let computeOptions: ModelComputeOptions
+        if desc.provider == .coreai || desc.computePlacement.value == .ane {
+            computeOptions = .allNeuralEngine
+        } else if desc.computePlacement.value.runsOnNeuralEngineLane {
+            computeOptions = .hybridANETowers
+        } else {
+            computeOptions = .allMLXGPU
+        }
         let engine = NativeMLXEmbeddingGemma2.makeBestAvailableEngine(
             checkpointURL: dirURL,
-            computeOptions: desc.computePlacement.value.runsOnNeuralEngineLane ? .hybridANETowers : .allMLXGPU
+            computeOptions: computeOptions
         )
         cachedEmbeddingEnginesByModel[desc.modelID] = engine
         return (engine, usesGPU)
+    }
+
+    /// Tiny 4x3 solid-gray PNG for warming the CoreML Vision ANE tower (`[672, 960]` landscape bucket).
+    private static func makeWarmupVisionPNG() -> Data? {
+        Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAIAAAA7ljmRAAAAE0lEQVR4nGNsaGhggAEmOAudAwA4HAGG+0Sg8wAAAABJRU5ErkJggg==")
     }
 
     // MARK: - Conversations / Messages / Media CRUD (with 409 lock guards)

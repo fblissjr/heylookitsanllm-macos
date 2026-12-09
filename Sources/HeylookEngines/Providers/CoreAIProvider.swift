@@ -428,6 +428,26 @@ public actor CoreAIProvider: InferenceProvider {
             return
         }
 
+        if descriptionState.supportsEmbeddings.value {
+            let dirURL = URL(fileURLWithPath: descriptionState.modelPath)
+            let sentinels = [
+                dirURL.appendingPathComponent("coreml/EmbeddingGemma2TextANE.mlmodelc/coremldata.bin"),
+                dirURL.appendingPathComponent("ane/EmbeddingGemma2TextANE.mlmodelc/coremldata.bin"),
+                dirURL.appendingPathComponent("EmbeddingGemma2TextANE.mlmodelc/coremldata.bin"),
+                dirURL.appendingPathComponent("coreml/EmbeddingGemma2TextANE.mlpackage/Manifest.json"),
+                dirURL.appendingPathComponent("ane/EmbeddingGemma2TextANE.mlpackage/Manifest.json"),
+                dirURL.appendingPathComponent("EmbeddingGemma2TextANE.mlpackage/Manifest.json"),
+            ]
+            guard sentinels.contains(where: { FileManager.default.isReadableFile(atPath: $0.path) }) else {
+                throw ProviderExecutionError.checkpointNotFound(
+                    modelID: modelID,
+                    path: descriptionState.modelPath
+                )
+            }
+            descriptionState.isLoaded = true
+            return
+        }
+
         #if canImport(CoreAILanguageModels)
         if let mainComp = bundleManifest?.mainComponent,
            FileManager.default.fileExists(

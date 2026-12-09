@@ -564,6 +564,34 @@ public actor HybridLocalEmbeddingEngine: EmbeddingEngine {
 
     public nonisolated var availablePromptNames: [String] { descriptor.availablePromptNames }
     public nonisolated var defaultPromptName: String? { descriptor.defaultPromptName }
+    public nonisolated var supportedModalities: [String] {
+        var mods = ["text"]
+        if descriptor.hasVision && hasCompiledANEVision {
+            mods.append("image")
+            if descriptor.hasVideo {
+                mods.append("video")
+            }
+        }
+        if descriptor.hasAudio && hasCompiledANEAudio {
+            mods.append("audio")
+        }
+        return mods
+    }
+
+    public nonisolated var effectiveMaxInputTokens: Int {
+        min(descriptor.maxInputTokens, ANECoreMLRuntime.supportedTextSequenceBuckets.max() ?? 1_024)
+    }
+
+    private nonisolated var effectiveVideoMaxFrames: Int {
+        let perFrame = max(1, descriptor.videoMaxSoftTokens + 2)
+        let budget = max(1, (effectiveMaxInputTokens - 64) / perFrame)
+        return min(descriptor.videoMaxFrames, budget)
+    }
+
+    private nonisolated var effectiveMaxWindowSeconds: Double {
+        guard descriptor.videoFPS > 0 else { return Double(effectiveVideoMaxFrames) }
+        return min(descriptor.maxWindowSeconds, Double(effectiveVideoMaxFrames) / descriptor.videoFPS)
+    }
 
     public init(
         checkpointURL: URL = NativeMLXEmbeddingGemma2.defaultCheckpointURL,
@@ -633,28 +661,28 @@ public actor HybridLocalEmbeddingEngine: EmbeddingEngine {
         for (idx, item) in inputs.enumerated() {
             let winOpts = try item.resolvedVideoWindows(itemIndex: idx)
             if let winOpts {
-                guard descriptor.hasVideo else {
+                guard supportedModalities.contains("video") else {
                     throw EmbeddingValidationError.unsupportedModality(
                         itemIndex: idx,
                         modality: "video",
-                        supported: descriptor.supportedModalities
+                        supported: supportedModalities
                     )
                 }
-                if let secs = winOpts.seconds, secs > descriptor.maxWindowSeconds {
+                if let secs = winOpts.seconds, secs > effectiveMaxWindowSeconds {
                     throw EmbeddingValidationError.videoWindowsExceedMaxSeconds(
                         itemIndex: idx,
                         requested: secs,
-                        maxSeconds: descriptor.maxWindowSeconds
+                        maxSeconds: effectiveMaxWindowSeconds
                     )
                 }
             }
             for part in item.parts {
                 if case let .media(kind, _, _, _, _) = part,
-                   !descriptor.supportedModalities.contains(kind.rawValue) {
+                   !supportedModalities.contains(kind.rawValue) {
                     throw EmbeddingValidationError.unsupportedModality(
                         itemIndex: idx,
                         modality: kind.rawValue,
-                        supported: descriptor.supportedModalities
+                        supported: supportedModalities
                     )
                 }
             }
@@ -717,7 +745,7 @@ public actor HybridLocalEmbeddingEngine: EmbeddingEngine {
 
             var windows = [VideoWindowEmbeddingResult]()
             if let videoURL = windowedVideoURL, let winOpts = plan.windowOptions {
-                let winSeconds = winOpts.seconds ?? descriptor.maxWindowSeconds
+                let winSeconds = winOpts.seconds ?? effectiveMaxWindowSeconds
                 if let metadata = try? await ArtifactProcessor.inspectVideoMetadata(for: videoURL) {
                     let ranges = WindowPlanner.consecutiveRanges(
                         duration: metadata.duration,
@@ -735,7 +763,7 @@ public actor HybridLocalEmbeddingEngine: EmbeddingEngine {
                             hi: hi,
                             sampling: winOpts.sampling,
                             fps: descriptor.videoFPS,
-                            maxFrames: descriptor.videoMaxFrames
+                            maxFrames: effectiveVideoMaxFrames
                         )) ?? []
                         guard !decodedFrames.isEmpty else { continue }
                         let roundedStart = (lo * 1000).rounded() / 1000
@@ -747,7 +775,8 @@ public actor HybridLocalEmbeddingEngine: EmbeddingEngine {
                             windowStart: lo,
                             windowEnd: hi,
                             promptPrefix: plan.promptPrefix,
-                            targetDim: targetDim
+                            targetDim: targetDim,
+                            itemIndex: idx
                         ) else {
                             throw EmbeddingEngineError.runtimeUnavailable(
                                 "Failed to encode video window (\(roundedStart)s-\(roundedEnd)s) on ANE."
@@ -784,7 +813,8 @@ public actor HybridLocalEmbeddingEngine: EmbeddingEngine {
         windowStart: Double = 0,
         windowEnd: Double = 0,
         promptPrefix: String = "",
-        targetDim: Int
+        targetDim: Int,
+        itemIndex: Int = 0
     ) async throws -> (vector: [Float], tokenCount: Int)? {
         guard let pieceTokenizer else { return nil }
         let visionUnit: TowerComputeUnit = computeOptions.visionEncoder == .mlxGPU
@@ -841,6 +871,12 @@ public actor HybridLocalEmbeddingEngine: EmbeddingEngine {
         }
 
         tokenIDs.append(pieceTokenizer.eosTokenID)
+        if tokenIDs.count > effectiveMaxInputTokens {
+            throw EmbeddingValidationError.invalidInput(
+                statusCode: 400,
+                detail: "input[\(itemIndex)]: expanded video window has \(tokenIDs.count) tokens; ANE limit is \(effectiveMaxInputTokens)"
+            )
+        }
         guard let vec = try await aneRuntime.encodeTextAndFuse(
             tokenIDs: tokenIDs,
             softTokens: softTokens.isEmpty ? nil : softTokens,
@@ -964,7 +1000,7 @@ public actor HybridLocalEmbeddingEngine: EmbeddingEngine {
                         duration: metadata.duration,
                         nativeFPS: metadata.nativeFPS,
                         fps: descriptor.videoFPS,
-                        maxFrames: descriptor.videoMaxFrames
+                        maxFrames: effectiveVideoMaxFrames
                     )
                     let decoded = try await ArtifactProcessor.decodeVideoFrames(
                         for: mediaURL,
@@ -990,10 +1026,10 @@ public actor HybridLocalEmbeddingEngine: EmbeddingEngine {
             }
         }
         tokenIDs.append(pieceTokenizer.eosTokenID)
-        if item.usesExplicitPromptName && tokenIDs.count > descriptor.maxInputTokens {
+        if tokenIDs.count > effectiveMaxInputTokens {
             throw EmbeddingValidationError.invalidInput(
                 statusCode: 400,
-                detail: "input[\(itemIndex)]: expanded input has \(tokenIDs.count) tokens; limit is \(descriptor.maxInputTokens)"
+                detail: "input[\(itemIndex)]: expanded input has \(tokenIDs.count) tokens; limit is \(effectiveMaxInputTokens)"
             )
         }
         guard let vec = try await aneRuntime.encodeTextAndFuse(
@@ -1023,6 +1059,34 @@ public actor MLXSwiftLMEmbeddingGemma2Engine: EmbeddingEngine {
     public nonisolated let descriptor: NativeMLXEmbeddingGemma2.CheckpointDescriptor
     public nonisolated var availablePromptNames: [String] { descriptor.availablePromptNames }
     public nonisolated var defaultPromptName: String? { descriptor.defaultPromptName }
+    public nonisolated var supportedModalities: [String] {
+        var mods = ["text"]
+        if descriptor.hasVision && hasCompiledANEVision {
+            mods.append("image")
+            if descriptor.hasVideo {
+                mods.append("video")
+            }
+        }
+        if descriptor.hasAudio && hasCompiledANEAudio {
+            mods.append("audio")
+        }
+        return mods
+    }
+
+    public nonisolated var effectiveMaxInputTokens: Int {
+        min(descriptor.maxInputTokens, ANECoreMLRuntime.supportedTextSequenceBuckets.max() ?? 1_024)
+    }
+
+    private nonisolated var effectiveVideoMaxFrames: Int {
+        let perFrame = max(1, descriptor.videoMaxSoftTokens + 2)
+        let budget = max(1, (effectiveMaxInputTokens - 64) / perFrame)
+        return min(descriptor.videoMaxFrames, budget)
+    }
+
+    private nonisolated var effectiveMaxWindowSeconds: Double {
+        guard descriptor.videoFPS > 0 else { return Double(effectiveVideoMaxFrames) }
+        return min(descriptor.maxWindowSeconds, Double(effectiveVideoMaxFrames) / descriptor.videoFPS)
+    }
     public nonisolated var supportedModalities: [String] { descriptor.supportedModalities }
 
     private nonisolated let hasANEVisionBundle: Bool
