@@ -123,19 +123,23 @@ public enum WindowPlanner {
         return chosen.sorted().map { inWindow[$0] }
     }
 
-    /// Returns consecutive `[start, end)` window boundaries across `duration` with non-overlapping stride `windowSeconds`.
+    /// Returns `[start, end)` window boundaries across `duration` stepping by `strideSeconds ?? windowSeconds`
+    /// and terminating once a window reaches `duration`.
     public static func consecutiveRanges(
         duration: Double,
-        windowSeconds: Double
+        windowSeconds: Double,
+        strideSeconds: Double? = nil
     ) -> [(start: Double, end: Double)] {
-        guard duration > 0, windowSeconds > 0, duration.isFinite, windowSeconds.isFinite else { return [] }
+        let effectiveStride = strideSeconds ?? windowSeconds
+        guard duration > 0, windowSeconds > 0, effectiveStride > 0,
+              duration.isFinite, windowSeconds.isFinite, effectiveStride.isFinite else { return [] }
         var ranges = [(start: Double, end: Double)]()
         var lo = 0.0
         while lo < duration - 1e-6 {
             let hi = min(lo + windowSeconds, duration)
             ranges.append((start: lo, end: hi))
-            if hi >= duration { break }
-            lo += windowSeconds
+            if hi >= duration - 1e-6 { break }
+            lo += effectiveStride
         }
         return ranges
     }

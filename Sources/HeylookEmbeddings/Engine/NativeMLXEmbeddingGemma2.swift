@@ -751,8 +751,16 @@ public actor HybridLocalEmbeddingEngine: EmbeddingEngine {
                 if let metadata = try? await ArtifactProcessor.inspectVideoMetadata(for: videoURL) {
                     let ranges = WindowPlanner.consecutiveRanges(
                         duration: metadata.duration,
-                        windowSeconds: winSeconds
+                        windowSeconds: winSeconds,
+                        strideSeconds: winOpts.stride
                     )
+                    if ranges.count > EmbeddingRequestLimits.maxVideoWindows {
+                        throw EmbeddingValidationError.videoWindowsExceedMaxCount(
+                            itemIndex: idx,
+                            count: ranges.count,
+                            maxWindows: EmbeddingRequestLimits.maxVideoWindows
+                        )
+                    }
                     let pcmSamples: [Float] = hasCompanionAudio
                         ? ((try? await ArtifactProcessor.decodeMonoPCM(for: videoURL)) ?? [])
                         : []
@@ -2064,8 +2072,16 @@ public actor MLXSwiftLMEmbeddingGemma2Engine: EmbeddingEngine {
         let windowSeconds = windowOptions.seconds ?? descriptor.maxWindowSeconds
         let ranges = WindowPlanner.consecutiveRanges(
             duration: metadata.duration,
-            windowSeconds: windowSeconds
+            windowSeconds: windowSeconds,
+            strideSeconds: windowOptions.stride
         )
+        if ranges.count > EmbeddingRequestLimits.maxVideoWindows {
+            throw EmbeddingValidationError.videoWindowsExceedMaxCount(
+                itemIndex: 0,
+                count: ranges.count,
+                maxWindows: EmbeddingRequestLimits.maxVideoWindows
+            )
+        }
         guard !ranges.isEmpty else { return ([], 0) }
 
         let pcmSamples: [Float] = includeAudio

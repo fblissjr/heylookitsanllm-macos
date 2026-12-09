@@ -190,7 +190,18 @@ final class TestDeterministicEmbeddingEngine: EmbeddingEngine, @unchecked Sendab
                        let duration = simulatedVideoDurationSeconds,
                        duration > 0 {
                         let winSec = videoOpts.seconds ?? maxWindowSeconds
-                        let ranges = WindowPlanner.consecutiveRanges(duration: duration, windowSeconds: winSec)
+                        let ranges = WindowPlanner.consecutiveRanges(
+                            duration: duration,
+                            windowSeconds: winSec,
+                            strideSeconds: videoOpts.stride
+                        )
+                        if ranges.count > EmbeddingRequestLimits.maxVideoWindows {
+                            throw EmbeddingValidationError.videoWindowsExceedMaxCount(
+                                itemIndex: index,
+                                count: ranges.count,
+                                maxWindows: EmbeddingRequestLimits.maxVideoWindows
+                            )
+                        }
                         for (wIdx, range) in ranges.enumerated() {
                             var winVec = accumulated
                             Self.accumulateTextFeatures("win:\(wIdx):\(range.start):\(range.end)", into: &winVec)

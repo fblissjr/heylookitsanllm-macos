@@ -120,6 +120,77 @@ struct EmbeddingsAndSpecializationTests {
         #expect(longRanges[1].start == 16.0 && longRanges[1].end == 32.0)
         #expect(longRanges[2].start == 32.0 && longRanges[2].end == 45.0)
 
+        // 5b. Overlapping `stride` (`64s` @ `32s` window / `16s` stride -> 3 full windows, zero redundant tail)
+        //     plus `/v1/embeddings` wire `windows.stride` routing and 422/400 bounds
+        let overlapRanges = WindowPlanner.consecutiveRanges(
+            duration: 64.0,
+            windowSeconds: 32.0,
+            strideSeconds: 16.0
+        )
+        #expect(overlapRanges.count == 3)
+        #expect(overlapRanges[0].start == 0.0 && overlapRanges[0].end == 32.0)
+        #expect(overlapRanges[1].start == 16.0 && overlapRanges[1].end == 48.0)
+        #expect(overlapRanges[2].start == 32.0 && overlapRanges[2].end == 64.0)
+
+        let strideResp = try await harness.sendJSON(
+            "POST",
+            "/v1/embeddings",
+            object: [
+                "model": "custom-emb-mlx",
+                "dimensions": 128,
+                "input": [[
+                    "content": [[
+                        "type": "video",
+                        "source": ["type": "base64", "media_type": "video/mp4", "data": dummyVideoB64],
+                        "windows": ["seconds": 6.0, "stride": 3.0, "sampling": "fps"],
+                    ]],
+                ]],
+            ]
+        )
+        #expect(strideResp.status == 200)
+        let strideJSON = try TestFixtures.decodeJSONObject(strideResp.body)
+        let strideRow = try #require((strideJSON["data"] as? [[String: Any]])?.first)
+        let strideWins = try #require(strideRow["windows"] as? [[String: Any]])
+        // 10.5s clip with 6.0s window and 3.0s stride -> [0.0, 6.0], [3.0, 9.0], [6.0, 10.5]
+        #expect(strideWins.count == 3)
+        #expect(strideWins[0]["start"] as? Double == 0.0 && strideWins[0]["end"] as? Double == 6.0)
+        #expect(strideWins[1]["start"] as? Double == 3.0 && strideWins[1]["end"] as? Double == 9.0)
+        #expect(strideWins[2]["start"] as? Double == 6.0 && strideWins[2]["end"] as? Double == 10.5)
+
+        for badWin: [String: Any] in [["seconds": 6.0, "stride": -2.0], ["seconds": 6.0, "stride": true]] {
+            let badResp = try await harness.sendJSON(
+                "POST",
+                "/v1/embeddings",
+                object: [
+                    "model": "custom-emb-mlx",
+                    "input": [[
+                        "content": [[
+                            "type": "video",
+                            "source": ["type": "base64", "media_type": "video/mp4", "data": dummyVideoB64],
+                            "windows": badWin,
+                        ]],
+                    ]],
+                ]
+            )
+            #expect(badResp.status == 422)
+        }
+
+        let tooManyWinsResp = try await harness.sendJSON(
+            "POST",
+            "/v1/embeddings",
+            object: [
+                "model": "custom-emb-mlx",
+                "input": [[
+                    "content": [[
+                        "type": "video",
+                        "source": ["type": "base64", "media_type": "video/mp4", "data": dummyVideoB64],
+                        "windows": ["seconds": 2.0, "stride": 0.01],
+                    ]],
+                ]],
+            ]
+        )
+        #expect(tooManyWinsResp.status == 400)
+
         // 6. Active /v1/embeddings request cancelled via DELETE /v1/requests/{id} returns 409 cancelled
         let slowEmb = TestDeterministicEmbeddingEngine(
             modelID: "slow-emb-mlx",

@@ -57,7 +57,9 @@ public enum EmbeddingModelFacts {
             ? EngineEmbeddingVideoWindows(
                 maxSeconds: descriptor.maxWindowSeconds,
                 sampling: ["fps", "content"],
-                defaultSampling: "fps"
+                defaultSampling: "fps",
+                supportsStride: true,
+                maxWindows: EmbeddingRequestLimits.maxVideoWindows
             )
             : nil
 

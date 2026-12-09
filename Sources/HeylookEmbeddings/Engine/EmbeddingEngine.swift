@@ -84,17 +84,27 @@ public enum VideoWindowSampling: String, Codable, CaseIterable, Sendable {
     }
 }
 
-/// Requested temporal windowing options for a single video block (`v2.0.233`–`v2.0.244` parity).
+/// Requested temporal windowing options for a single video block (`v2.0.233`–`v2.0.360` parity).
 public struct VideoWindowOptions: Codable, Sendable, Equatable {
     public let seconds: Double?
+    public let stride: Double?
     public let sampling: VideoWindowSampling
 
-    public init(seconds: Double? = nil, sampling: VideoWindowSampling = .fps) {
+    public init(
+        seconds: Double? = nil,
+        stride: Double? = nil,
+        sampling: VideoWindowSampling = .fps
+    ) {
         self.seconds = seconds
+        self.stride = stride
         self.sampling = sampling
     }
 
-    public static func validated(seconds: Double?, samplingRaw: String?) throws -> VideoWindowOptions {
+    public static func validated(
+        seconds: Double?,
+        stride: Double? = nil,
+        samplingRaw: String?
+    ) throws -> VideoWindowOptions {
         let sampling: VideoWindowSampling
         if let samplingRaw {
             guard let parsed = VideoWindowSampling(rawValue: samplingRaw), parsed != .off else {
@@ -107,7 +117,10 @@ public struct VideoWindowOptions: Codable, Sendable, Equatable {
         if let seconds, (!seconds.isFinite || seconds <= 0) {
             throw EmbeddingValidationError.invalidWindowSeconds(seconds)
         }
-        return VideoWindowOptions(seconds: seconds, sampling: sampling)
+        if let stride, (!stride.isFinite || stride <= 0) {
+            throw EmbeddingValidationError.invalidWindowStride(stride)
+        }
+        return VideoWindowOptions(seconds: seconds, stride: stride, sampling: sampling)
     }
 }
 
@@ -118,8 +131,10 @@ public enum EmbeddingValidationError: LocalizedError, Sendable, Equatable {
     case unsupportedModality(itemIndex: Int, modality: String, supported: [String])
     case videoWindowsUnsupported(itemIndex: Int, detail: String)
     case videoWindowsExceedMaxSeconds(itemIndex: Int, requested: Double, maxSeconds: Double)
+    case videoWindowsExceedMaxCount(itemIndex: Int, count: Int, maxWindows: Int)
     case invalidWindowSampling(String)
     case invalidWindowSeconds(Double)
+    case invalidWindowStride(Double)
     case windowedVideoRequiresSingleVideoBlock(itemIndex: Int)
     case windowedVideoNonVideoBlock(itemIndex: Int, kind: ArtifactKind)
     case invalidInput(statusCode: Int, detail: String)
@@ -128,6 +143,7 @@ public enum EmbeddingValidationError: LocalizedError, Sendable, Equatable {
         switch self {
         case .invalidWindowSampling,
              .invalidWindowSeconds,
+             .invalidWindowStride,
              .windowedVideoRequiresSingleVideoBlock,
              .windowedVideoNonVideoBlock:
             return 422
@@ -137,7 +153,8 @@ public enum EmbeddingValidationError: LocalizedError, Sendable, Equatable {
              .unsupportedDimensions,
              .unsupportedModality,
              .videoWindowsUnsupported,
-             .videoWindowsExceedMaxSeconds:
+             .videoWindowsExceedMaxSeconds,
+             .videoWindowsExceedMaxCount:
             return 400
         }
     }
@@ -159,10 +176,14 @@ public enum EmbeddingValidationError: LocalizedError, Sendable, Equatable {
             return "input[\(itemIndex)]: \(detail)"
         case let .videoWindowsExceedMaxSeconds(itemIndex, _, maxSeconds):
             return "input[\(itemIndex)]: windows.seconds exceeds \(maxSeconds)"
+        case let .videoWindowsExceedMaxCount(itemIndex, count, maxWindows):
+            return "input[\(itemIndex)]: video windows count (\(count)) exceeds max_windows (\(maxWindows)); increase windows.stride or windows.seconds"
         case let .invalidWindowSampling(raw):
             return "Invalid video window sampling '\(raw)'; expected 'fps' or 'content'"
         case let .invalidWindowSeconds(seconds):
             return "Invalid video window seconds (\(seconds)); must be > 0"
+        case let .invalidWindowStride(stride):
+            return "Invalid video window stride (\(stride)); must be > 0"
         case let .windowedVideoRequiresSingleVideoBlock(itemIndex):
             return "input[\(itemIndex)]: an item with video windows must contain only that video block"
         case let .windowedVideoNonVideoBlock(itemIndex, kind):
@@ -309,8 +330,12 @@ public struct EmbeddingInput: Sendable, Equatable {
             if let seconds = explicit.seconds, !seconds.isFinite || seconds <= 0 {
                 throw EmbeddingValidationError.invalidWindowSeconds(seconds)
             }
+            if let stride = explicit.stride, !stride.isFinite || stride <= 0 {
+                throw EmbeddingValidationError.invalidWindowStride(stride)
+            }
             return VideoWindowOptions(
                 seconds: explicit.seconds,
+                stride: explicit.stride,
                 sampling: explicit.sampling == .off ? .fps : explicit.sampling
             )
         }
@@ -485,6 +510,7 @@ public enum EmbeddingEngineError: LocalizedError, Sendable, Equatable {
 /// `/v1/models`, and `HeylookMLXEngine` client-side batch planning (`heylookitsanllm` `v2.0.239` parity).
 public struct EmbeddingRequestLimits: Codable, Sendable, Equatable {
     public static let maxItems: Int = 16
+    public static let maxVideoWindows: Int = 256
     public static let maxBlocksPerItem: Int = 32
     public static let maxTextChars: Int = 131_072
     public static let maxImageOrAudioBytes: Int = 32 * 1024 * 1024

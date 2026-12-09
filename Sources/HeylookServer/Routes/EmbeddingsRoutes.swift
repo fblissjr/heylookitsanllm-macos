@@ -218,7 +218,9 @@ public enum EmbeddingsRoutes {
                         guard let winDict = rawWindows as? [String: Any] else {
                             throw WorkbenchError.unprocessable(message: "windows must be a JSON object")
                         }
-                        let extraWin = winDict.keys.filter { $0 != "seconds" && $0 != "sampling" }.sorted()
+                        let extraWin = winDict.keys.filter {
+                            $0 != "seconds" && $0 != "stride" && $0 != "sampling"
+                        }.sorted()
                         if !extraWin.isEmpty {
                             throw WorkbenchError.unprocessable(
                                 message: "windows unknown key(s): \(extraWin.joined(separator: ", "))"
@@ -232,9 +234,21 @@ public enum EmbeddingsRoutes {
                             }
                             secs = num.doubleValue
                         }
+                        var strideVal: Double? = nil
+                        if let rawStride = winDict["stride"], !(rawStride is NSNull) {
+                            guard let num = rawStride as? NSNumber,
+                                  CFGetTypeID(num) != CFBooleanGetTypeID() else {
+                                throw WorkbenchError.unprocessable(message: "windows.stride must be > 0")
+                            }
+                            strideVal = num.doubleValue
+                        }
                         let samplingRaw = winDict["sampling"] as? String
                         do {
-                            let validatedWin = try VideoWindowOptions.validated(seconds: secs, samplingRaw: samplingRaw)
+                            let validatedWin = try VideoWindowOptions.validated(
+                                seconds: secs,
+                                stride: strideVal,
+                                samplingRaw: samplingRaw
+                            )
                             videoWindows[blockIdx] = validatedWin
                         } catch let valErr as EmbeddingValidationError {
                             throw valErr.wireValidationError

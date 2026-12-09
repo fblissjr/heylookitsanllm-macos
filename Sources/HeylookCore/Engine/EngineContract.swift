@@ -394,17 +394,38 @@ public struct EngineEmbeddingVideoWindows: Codable, Sendable, Equatable {
     public let maxSeconds: Double
     public let sampling: [String]
     public let defaultSampling: String
+    public let supportsStride: Bool
+    public let maxWindows: Int
 
     enum CodingKeys: String, CodingKey {
         case maxSeconds = "max_seconds"
         case sampling
         case defaultSampling = "default_sampling"
+        case supportsStride = "supports_stride"
+        case maxWindows = "max_windows"
     }
 
-    public init(maxSeconds: Double, sampling: [String] = ["fps", "content"], defaultSampling: String = "fps") {
+    public init(
+        maxSeconds: Double,
+        sampling: [String] = ["fps", "content"],
+        defaultSampling: String = "fps",
+        supportsStride: Bool = true,
+        maxWindows: Int = 256
+    ) {
         self.maxSeconds = maxSeconds
         self.sampling = sampling
         self.defaultSampling = defaultSampling
+        self.supportsStride = supportsStride
+        self.maxWindows = maxWindows
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.maxSeconds = try container.decode(Double.self, forKey: .maxSeconds)
+        self.sampling = try container.decodeIfPresent([String].self, forKey: .sampling) ?? ["fps", "content"]
+        self.defaultSampling = try container.decodeIfPresent(String.self, forKey: .defaultSampling) ?? "fps"
+        self.supportsStride = try container.decodeIfPresent(Bool.self, forKey: .supportsStride) ?? true
+        self.maxWindows = try container.decodeIfPresent(Int.self, forKey: .maxWindows) ?? 256
     }
 }
 
