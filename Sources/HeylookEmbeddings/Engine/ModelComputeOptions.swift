@@ -301,6 +301,58 @@ public enum ANETowerInspector {
         return nil
     }
 
+    /// Reads the exact supported `packed_input` sequence lengths from a compiled
+    /// `EmbeddingGemma2TextANE.mlmodelc/metadata.json` (`enumeratedShapes` or fixed `shape`),
+    /// falling back to `ANECoreMLRuntime.supportedTextSequenceBuckets` when unavailable.
+    public static func textSequenceBuckets(
+        in checkpointDirectory: URL = NativeMLXEmbeddingGemma2.defaultCheckpointURL
+    ) -> [Int] {
+        guard let bundleURL = locateBundle(for: .textBackbone, in: checkpointDirectory) else {
+            return ANECoreMLRuntime.supportedTextSequenceBuckets
+        }
+        let metaURL = bundleURL.appendingPathComponent("metadata.json")
+        guard let data = try? Data(contentsOf: metaURL),
+              let parsed = try? JSONSerialization.jsonObject(with: data)
+        else {
+            return ANECoreMLRuntime.supportedTextSequenceBuckets
+        }
+        let entries: [[String: Any]]
+        if let arr = parsed as? [[String: Any]] {
+            entries = arr
+        } else if let dict = parsed as? [String: Any] {
+            entries = [dict]
+        } else {
+            return ANECoreMLRuntime.supportedTextSequenceBuckets
+        }
+        for entry in entries {
+            guard let inputs = entry["inputSchema"] as? [[String: Any]] else { continue }
+            for inp in inputs where (inp["name"] as? String) == "packed_input" {
+                var lengths = Set<Int>()
+                if let enumStr = inp["enumeratedShapes"] as? String,
+                   let enumData = enumStr.data(using: .utf8),
+                   let shapes = try? JSONSerialization.jsonObject(with: enumData) as? [[Any]] {
+                    for s in shapes where s.count >= 2 {
+                        if let n = (s[1] as? NSNumber)?.intValue, n > 0 {
+                            lengths.insert(n)
+                        }
+                    }
+                }
+                if lengths.isEmpty,
+                   let shapeStr = inp["shape"] as? String,
+                   let shapeData = shapeStr.data(using: .utf8),
+                   let shape = try? JSONSerialization.jsonObject(with: shapeData) as? [Any],
+                   shape.count >= 2,
+                   let n = (shape[1] as? NSNumber)?.intValue, n > 0 {
+                    lengths.insert(n)
+                }
+                if !lengths.isEmpty {
+                    return lengths.sorted()
+                }
+            }
+        }
+        return ANECoreMLRuntime.supportedTextSequenceBuckets
+    }
+
     /// Synchronously checks which CoreML ANE tower bundles exist on disk for `checkpointDirectory`.
     public static func statusSnapshot(
         options: ModelComputeOptions,
@@ -765,10 +817,44 @@ public actor ANECoreMLRuntime {
         dimensions: Int = Matryoshka.gemma2NativeDimensions
     ) async throws -> [Float]? {
         guard !tokenIDs.isEmpty,
-              let bucketLen = Self.supportedTextSequenceBuckets.first(where: { tokenIDs.count <= $0 }),
               let tokData = tokenEmbeddingTable(),
               let textModel = try await model(for: .textBackbone, unit: unit)
         else {
+            return nil
+        }
+
+        // Derive supported sequence lengths directly from the loaded MLModel description
+        // so fixed-shape (e.g. [1, 512, 513]) and enumerated-shape bundles both match exactly.
+        let allowedBuckets: [Int]
+        if let constraint = textModel.modelDescription.inputDescriptionsByName["packed_input"]?.multiArrayConstraint {
+            switch constraint.shapeConstraint.type {
+            case .enumerated:
+                let parsed = constraint.shapeConstraint.enumeratedShapes
+                    .compactMap { $0.count >= 2 ? $0[1].intValue : nil }
+                    .filter { $0 > 0 }
+                allowedBuckets = parsed.isEmpty ? Self.supportedTextSequenceBuckets : Array(Set(parsed)).sorted()
+            case .range:
+                if constraint.shapeConstraint.sizeRangeForDimension.count >= 2 {
+                    let r = constraint.shapeConstraint.sizeRangeForDimension[1].rangeValue
+                    let lo = max(1, r.location)
+                    let hi = r.length > 0 ? (r.location + r.length - 1) : (Self.supportedTextSequenceBuckets.max() ?? 1024)
+                    let target = min(hi, max(lo, tokenIDs.count))
+                    allowedBuckets = [target]
+                } else {
+                    allowedBuckets = Self.supportedTextSequenceBuckets
+                }
+            default:
+                if constraint.shape.count >= 2, constraint.shape[1].intValue > 0 {
+                    allowedBuckets = [constraint.shape[1].intValue]
+                } else {
+                    allowedBuckets = Self.supportedTextSequenceBuckets
+                }
+            }
+        } else {
+            allowedBuckets = Self.supportedTextSequenceBuckets
+        }
+
+        guard let bucketLen = allowedBuckets.first(where: { tokenIDs.count <= $0 }) else {
             return nil
         }
 

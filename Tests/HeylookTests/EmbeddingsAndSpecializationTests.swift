@@ -576,24 +576,29 @@ struct EmbeddingsAndSpecializationTests {
             }
         }
 
-        // Create TextANE bundle only -> preload succeeds, modalities = ["text"], >1024 tokens throws 400
+        // Create TextANE bundle with fixed [1, 512, 513] metadata.json -> derives 512 max tokens
         let textBundle = coremlDir.appendingPathComponent("EmbeddingGemma2TextANE.mlmodelc", isDirectory: true)
         try FileManager.default.createDirectory(at: textBundle, withIntermediateDirectories: true)
         try Data([0x01]).write(to: textBundle.appendingPathComponent("coremldata.bin"))
+        let meta512 = """
+        [{"inputSchema": [{"name": "packed_input", "shape": "[1, 512, 513]", "hasShapeFlexibility": "0"}]}]
+        """
+        try meta512.write(to: textBundle.appendingPathComponent("metadata.json"), atomically: true, encoding: .utf8)
         let providerPresent = CoreAIProvider(description: desc)
         try await providerPresent.preload()
         let describedAfterLoad = await providerPresent.describe()
         #expect(describedAfterLoad.isLoaded == true)
 
         let engine = HybridLocalEmbeddingEngine(checkpointURL: bundleDir, computeOptions: .allNeuralEngine)
-        #expect(engine.effectiveMaxInputTokens == 1_024)
+        #expect(engine.aneTextSequenceBuckets == [512])
+        #expect(engine.effectiveMaxInputTokens == 512)
         #expect(engine.supportedModalities == ["text"])
 
-        // 1,100 single-character tokens exceeds 1,024 ANE bucket limit -> typed 400 (not 503)
-        let longText = String(repeating: "a ", count: 1_100)
+        // 600 single-character tokens exceeds 512 ANE fixed bucket -> typed 400 (not 503)
+        let longText = String(repeating: "a ", count: 600)
         do {
             _ = try await engine.embedBatch([EmbeddingInput(parts: [.text(longText)], promptName: nil)], dimensions: 768)
-            Issue.record("Expected 400 EmbeddingValidationError.invalidInput for >1024 tokens")
+            Issue.record("Expected 400 EmbeddingValidationError.invalidInput for >512 tokens")
         } catch let valErr as EmbeddingValidationError {
             #expect(valErr.statusCode == 400)
         }

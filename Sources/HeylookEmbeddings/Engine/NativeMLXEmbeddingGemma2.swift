@@ -559,6 +559,7 @@ public actor HybridLocalEmbeddingEngine: EmbeddingEngine {
     public nonisolated let supportedDimensions: [Int] = Matryoshka.gemma2Dimensions
 
     public nonisolated let descriptor: NativeMLXEmbeddingGemma2.CheckpointDescriptor
+    public nonisolated let aneTextSequenceBuckets: [Int]
     private let aneRuntime: ANECoreMLRuntime
     private let pieceTokenizer: CheckpointPieceTokenizer?
 
@@ -579,7 +580,7 @@ public actor HybridLocalEmbeddingEngine: EmbeddingEngine {
     }
 
     public nonisolated var effectiveMaxInputTokens: Int {
-        min(descriptor.maxInputTokens, ANECoreMLRuntime.supportedTextSequenceBuckets.max() ?? 1_024)
+        min(descriptor.maxInputTokens, aneTextSequenceBuckets.max() ?? 1_024)
     }
 
     private nonisolated var effectiveVideoMaxFrames: Int {
@@ -603,6 +604,7 @@ public actor HybridLocalEmbeddingEngine: EmbeddingEngine {
         self.hasCompiledANETowers = anePresent
         self.hasCompiledANEVision = ANETowerInspector.locateBundle(for: .visionEncoder, in: checkpointURL) != nil
         self.hasCompiledANEAudio = ANETowerInspector.locateBundle(for: .audioEncoder, in: checkpointURL) != nil
+        self.aneTextSequenceBuckets = ANETowerInspector.textSequenceBuckets(in: checkpointURL)
         self.modelID = checkpointURL.lastPathComponent
         self.aneRuntime = ANECoreMLRuntime(checkpointDirectory: checkpointURL)
         self.pieceTokenizer = CheckpointPieceTokenizer.load(from: checkpointURL)
