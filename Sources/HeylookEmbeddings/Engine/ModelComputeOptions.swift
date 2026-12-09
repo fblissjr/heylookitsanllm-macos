@@ -558,11 +558,25 @@ public actor ANECoreMLRuntime {
             return nil
         }
         let shape: [NSNumber] = [1, 3, NSNumber(value: height), NSNumber(value: width)]
-        let inputArray = try MLMultiArray(shape: shape, dataType: .float32)
-        let dstPtr = inputArray.dataPointer.bindMemory(to: Float.self, capacity: pixels.count)
-        pixels.withUnsafeBufferPointer { src in
-            guard let base = src.baseAddress else { return }
-            dstPtr.update(from: base, count: pixels.count)
+        let expectedType = visionModel.modelDescription.inputDescriptionsByName["pixels"]?
+            .multiArrayConstraint?.dataType ?? .float32
+        let inputArray: MLMultiArray
+        if expectedType == .float16 {
+            inputArray = try MLMultiArray(shape: shape, dataType: .float16)
+            let dstPtr = inputArray.dataPointer.bindMemory(to: Float16.self, capacity: pixels.count)
+            pixels.withUnsafeBufferPointer { src in
+                guard let base = src.baseAddress else { return }
+                for i in 0..<pixels.count {
+                    dstPtr[i] = Float16(base[i])
+                }
+            }
+        } else {
+            inputArray = try MLMultiArray(shape: shape, dataType: .float32)
+            let dstPtr = inputArray.dataPointer.bindMemory(to: Float.self, capacity: pixels.count)
+            pixels.withUnsafeBufferPointer { src in
+                guard let base = src.baseAddress else { return }
+                dstPtr.update(from: base, count: pixels.count)
+            }
         }
         let provider = try MLDictionaryFeatureProvider(dictionary: ["pixels": inputArray])
         let outFeatures = try Self.runSyncPrediction(model: visionModel, provider: provider)
@@ -606,8 +620,11 @@ public actor ANECoreMLRuntime {
         let srcH = max(1, cgImage.height)
         let aspect = Double(srcW) / Double(srcH)
 
+        // Avoid upscaling compact images (e.g. <=672px webcam frames/portraits) into
+        // the 280-token buckets where ANE attention spills past SRAM (~8x slower).
+        let useCompactBucket = forVideoBudget || (max(srcW, srcH) <= 672 && (srcW * srcH) <= 480 * 672)
         let (targetH, targetW): (Int, Int)
-        if forVideoBudget {
+        if useCompactBucket {
             if aspect > 1.15 {
                 (targetH, targetW) = (480, 672)
             } else if aspect < 0.87 {
