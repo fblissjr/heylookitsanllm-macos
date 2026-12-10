@@ -673,5 +673,26 @@ struct EmbeddingsAndSpecializationTests {
         } catch let valErr as EmbeddingValidationError {
             #expect(valErr.statusCode == 400)
         }
+
+        // Upgrade metadata.json to Multi-Function MLProgram (seq_128..seq_2048) -> auto-discovers all buckets & function names
+        let metaMultiFn = """
+        [{
+          "functions": [
+            {"name": "seq_128", "inputSchema": [{"name": "packed_input", "shape": "[1, 128, 513]"}]},
+            {"name": "seq_256", "inputSchema": [{"name": "packed_input", "shape": "[1, 256, 513]"}]},
+            {"name": "seq_512", "inputSchema": [{"name": "packed_input", "shape": "[1, 512, 513]"}]},
+            {"name": "seq_1024", "inputSchema": [{"name": "packed_input", "shape": "[1, 1024, 513]"}]},
+            {"name": "seq_2048", "inputSchema": [{"name": "packed_input", "shape": "[1, 2048, 513]"}]}
+          ],
+          "inputSchema": [{"name": "packed_input", "shape": "[1, 512, 513]"}]
+        }]
+        """
+        try metaMultiFn.write(to: textBundle.appendingPathComponent("metadata.json"), atomically: true, encoding: .utf8)
+        let fnMap = ANETowerInspector.textSequenceFunctionMap(in: bundleDir)
+        #expect(fnMap == [128: "seq_128", 256: "seq_256", 512: "seq_512", 1024: "seq_1024", 2048: "seq_2048"])
+        #expect(ANETowerInspector.textSequenceBuckets(in: bundleDir) == [128, 256, 512, 1024, 2048])
+        let engineMultiFn = HybridLocalEmbeddingEngine(checkpointURL: bundleDir, computeOptions: .allNeuralEngine)
+        #expect(engineMultiFn.aneTextSequenceBuckets == [128, 256, 512, 1024, 2048])
+        #expect(engineMultiFn.effectiveMaxInputTokens == 2048)
     }
 }
