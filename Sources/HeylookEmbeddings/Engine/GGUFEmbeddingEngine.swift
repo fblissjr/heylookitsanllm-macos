@@ -231,11 +231,20 @@ public actor GGUFEmbeddingEngine: EmbeddingEngine {
                 )
             }
             if try item.resolvedVideoWindows(itemIndex: idx) != nil {
-                // llama-server samples video frames internally; video windows run on MLX embedding models only.
+                // llama-server samples video frames internally; video windows run on MLX/CoreAI embedding models only.
                 throw EmbeddingValidationError.videoWindowsUnsupported(
                     itemIndex: idx,
-                    detail: "video windows run on MLX embedding models only"
+                    detail: "video windows run on MLX/CoreAI embedding models only"
                 )
+            }
+            if try item.resolvedAudioWindows(itemIndex: idx) != nil {
+                throw EmbeddingValidationError.audioWindowsUnsupported(
+                    itemIndex: idx,
+                    detail: "audio windows run on MLX/CoreAI embedding models only"
+                )
+            }
+            if let vt = item.visionTokens {
+                throw EmbeddingValidationError.unsupportedVisionTokens(requested: vt, supported: [])
             }
             for part in item.parts {
                 if case let .media(kind, _, _, _, _) = part,

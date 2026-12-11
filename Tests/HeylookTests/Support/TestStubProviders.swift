@@ -156,6 +156,21 @@ final class TestDeterministicEmbeddingEngine: EmbeddingEngine, @unchecked Sendab
                     maxSeconds: maxWindowSeconds
                 )
             }
+            if let audioOpts = try input.resolvedAudioWindows(itemIndex: index),
+               let secs = audioOpts.seconds,
+               secs > ArtifactProcessor.audioWindowSeconds {
+                throw EmbeddingValidationError.audioWindowsExceedMaxSeconds(
+                    itemIndex: index,
+                    requested: secs,
+                    maxSeconds: ArtifactProcessor.audioWindowSeconds
+                )
+            }
+            if let vt = input.visionTokens, !EmbeddingRequestLimits.gemma2VisionTokens.contains(vt) {
+                throw EmbeddingValidationError.unsupportedVisionTokens(
+                    requested: vt,
+                    supported: EmbeddingRequestLimits.gemma2VisionTokens
+                )
+            }
 
             var accumulated = [Float](repeating: 0, count: nativeDimensions)
             var tokenCount = 0
@@ -183,6 +198,34 @@ final class TestDeterministicEmbeddingEngine: EmbeddingEngine, @unchecked Sendab
                         bytes: payload,
                         into: &accumulated
                     )
+                    if kind == .audio, let audioOpts = try input.resolvedAudioWindows(itemIndex: index) {
+                        let winSec = audioOpts.seconds ?? ArtifactProcessor.audioWindowSeconds
+                        let totalDur = simulatedVideoDurationSeconds ?? 40.0
+                        let ranges = WindowPlanner.consecutiveRanges(
+                            duration: totalDur,
+                            windowSeconds: winSec,
+                            strideSeconds: audioOpts.stride
+                        )
+                        if ranges.count > EmbeddingRequestLimits.maxAudioWindows {
+                            throw EmbeddingValidationError.audioWindowsExceedMaxCount(
+                                itemIndex: index,
+                                count: ranges.count,
+                                maxWindows: EmbeddingRequestLimits.maxAudioWindows
+                            )
+                        }
+                        for (lo, hi) in ranges {
+                            var wVec = [Float](repeating: 0, count: nativeDimensions)
+                            Self.accumulateTextFeatures("aud:\(lo):\(hi)", into: &wVec)
+                            windowResults.append(
+                                VideoWindowEmbeddingResult(
+                                    start: (lo * 1000).rounded() / 1000,
+                                    end: (hi * 1000).rounded() / 1000,
+                                    frameTimes: [],
+                                    vector: Matryoshka.project(wVec, dimensions: targetDim)
+                                )
+                            )
+                        }
+                    }
                     tokenCount += max(8, min(512, payload.count / 128 + 16))
 
                     if kind == .video,

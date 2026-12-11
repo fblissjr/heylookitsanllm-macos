@@ -48,7 +48,8 @@ public enum EmbeddingModelFacts {
     /// Derives `EngineEmbeddingFacts` directly from a loaded `CheckpointDescriptor`.
     public static func fromCheckpoint(
         _ descriptor: NativeMLXEmbeddingGemma2.CheckpointDescriptor,
-        computePlacement: String? = nil
+        computePlacement: String? = nil,
+        modelPath: URL? = nil
     ) -> EngineEmbeddingFacts {
         let nativeDim = max(1, descriptor.embeddingDim)
         let dimensions = supportedDimensions(forNativeDimension: nativeDim)
@@ -62,6 +63,26 @@ public enum EmbeddingModelFacts {
                 maxWindows: EmbeddingRequestLimits.maxVideoWindows
             )
             : nil
+        let audioWindows: EngineEmbeddingAudioWindows? = modalities.contains("audio")
+            ? EngineEmbeddingAudioWindows(
+                maxSeconds: ArtifactProcessor.audioWindowSeconds,
+                supportsStride: true,
+                maxWindows: EmbeddingRequestLimits.maxAudioWindows
+            )
+            : nil
+        let visionTokens: [Int]?
+        if modalities.contains("image") {
+            if computePlacement == "ane", let modelPath {
+                let buckets = ANETowerInspector.visionTokenBuckets(in: modelPath)
+                visionTokens = buckets.isEmpty ? [140, 280] : buckets
+            } else if computePlacement == "ane" {
+                visionTokens = [140, 280]
+            } else {
+                visionTokens = EmbeddingRequestLimits.gemma2VisionTokens
+            }
+        } else {
+            visionTokens = nil
+        }
 
         return EngineEmbeddingFacts(
             modalities: modalities,
@@ -72,6 +93,8 @@ public enum EmbeddingModelFacts {
             normalization: "l2",
             videoAudio: "separate_audio_block",
             videoWindows: videoWindows,
+            audioWindows: audioWindows,
+            visionTokens: visionTokens,
             limits: EngineEmbeddingLimits(
                 maxBatchSize: EmbeddingRequestLimits.maxItems,
                 maxTotalTokens: descriptor.maxInputTokens,
@@ -116,7 +139,11 @@ public enum EmbeddingModelFacts {
             guard isGemma2Emb || hasPooling || !descriptor.prompts.isEmpty else {
                 return nil
             }
-            return fromCheckpoint(descriptor, computePlacement: computePlacement)
+            return fromCheckpoint(
+                descriptor,
+                computePlacement: computePlacement,
+                modelPath: modelPath
+            )
         case .remote:
             return nil
         }

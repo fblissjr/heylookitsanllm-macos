@@ -17,7 +17,7 @@ public enum EmbeddingsRoutes {
             throw WorkbenchError.unprocessable(message: "Request body must be a JSON object")
         }
 
-        let allowedTopKeys: Set<String> = ["model", "input", "dimensions"]
+        let allowedTopKeys: Set<String> = ["model", "input", "dimensions", "vision_tokens"]
         let extraTop = root.keys.filter { !allowedTopKeys.contains($0) }.sorted()
         if !extraTop.isEmpty {
             throw WorkbenchError.unprocessable(message: "Unknown field(s): \(extraTop.joined(separator: ", "))")
@@ -40,6 +40,20 @@ public enum EmbeddingsRoutes {
                 throw WorkbenchError.unprocessable(message: "'dimensions' must be > 0", field: "dimensions")
             }
             dimensions = dimInt
+        }
+
+        var visionTokens: Int? = nil
+        if let rawVT = root["vision_tokens"], !(rawVT is NSNull) {
+            guard let num = rawVT as? NSNumber,
+                  CFGetTypeID(num) != CFBooleanGetTypeID(),
+                  floor(num.doubleValue) == num.doubleValue else {
+                throw WorkbenchError.unprocessable(message: "'vision_tokens' must be a positive integer", field: "vision_tokens")
+            }
+            let vtInt = num.intValue
+            guard vtInt > 0 else {
+                throw WorkbenchError.unprocessable(message: "'vision_tokens' must be > 0", field: "vision_tokens")
+            }
+            visionTokens = vtInt
         }
 
         guard let rawInput = root["input"] else {
@@ -121,6 +135,7 @@ public enum EmbeddingsRoutes {
 
             var parts: [MessagesRequest.MessageTurn.ContentPart] = []
             var videoWindows: [Int: VideoWindowOptions] = [:]
+            var audioWindows: [Int: AudioWindowOptions] = [:]
 
             for (blockIdx, rawBlock) in rawContent.enumerated() {
                 guard let blockDict = rawBlock as? [String: Any],
@@ -205,22 +220,23 @@ public enum EmbeddingsRoutes {
                     }
 
                     if let rawWindows = blockDict["windows"], !(rawWindows is NSNull) {
-                        guard blockType == "video" else {
+                        guard blockType == "video" || blockType == "audio" else {
                             throw WorkbenchError.unprocessable(
-                                message: "input[\(itemIdx)]: windows applies to video blocks only"
+                                message: "input[\(itemIdx)]: windows applies to video or audio blocks only"
                             )
                         }
                         guard rawContent.count == 1 else {
                             throw WorkbenchError.unprocessable(
-                                message: "input[\(itemIdx)]: an item with video windows must contain only that video block"
+                                message: "input[\(itemIdx)]: an item with \(blockType) windows must contain only that \(blockType) block"
                             )
                         }
                         guard let winDict = rawWindows as? [String: Any] else {
                             throw WorkbenchError.unprocessable(message: "windows must be a JSON object")
                         }
-                        let extraWin = winDict.keys.filter {
-                            $0 != "seconds" && $0 != "stride" && $0 != "sampling"
-                        }.sorted()
+                        let allowedWinKeys: Set<String> = blockType == "video"
+                            ? ["seconds", "stride", "sampling"]
+                            : ["seconds", "stride"]
+                        let extraWin = winDict.keys.filter { !allowedWinKeys.contains($0) }.sorted()
                         if !extraWin.isEmpty {
                             throw WorkbenchError.unprocessable(
                                 message: "windows unknown key(s): \(extraWin.joined(separator: ", "))"
@@ -242,14 +258,22 @@ public enum EmbeddingsRoutes {
                             }
                             strideVal = num.doubleValue
                         }
-                        let samplingRaw = winDict["sampling"] as? String
                         do {
-                            let validatedWin = try VideoWindowOptions.validated(
-                                seconds: secs,
-                                stride: strideVal,
-                                samplingRaw: samplingRaw
-                            )
-                            videoWindows[blockIdx] = validatedWin
+                            if blockType == "video" {
+                                let samplingRaw = winDict["sampling"] as? String
+                                let validatedWin = try VideoWindowOptions.validated(
+                                    seconds: secs,
+                                    stride: strideVal,
+                                    samplingRaw: samplingRaw
+                                )
+                                videoWindows[blockIdx] = validatedWin
+                            } else {
+                                let validatedWin = try AudioWindowOptions.validated(
+                                    seconds: secs,
+                                    stride: strideVal
+                                )
+                                audioWindows[blockIdx] = validatedWin
+                            }
                         } catch let valErr as EmbeddingValidationError {
                             throw valErr.wireValidationError
                         }
@@ -268,11 +292,17 @@ public enum EmbeddingsRoutes {
                     promptName: promptName,
                     hasExplicitPromptName: hasExplicitPromptName,
                     videoWindowsByBlockIndex: videoWindows,
+                    audioWindowsByBlockIndex: audioWindows,
                     hasInvalidMediaMIME: nil
                 )
             )
         }
 
-        return EmbeddingWireRequest(model: model, items: parsedItems, dimensions: dimensions)
+        return EmbeddingWireRequest(
+            model: model,
+            items: parsedItems,
+            dimensions: dimensions,
+            visionTokens: visionTokens
+        )
     }
 }

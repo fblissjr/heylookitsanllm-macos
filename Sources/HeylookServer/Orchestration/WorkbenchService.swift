@@ -1218,6 +1218,9 @@ public actor WorkbenchService: WorkbenchBackend {
         if let dims = request.dimensions, dims <= 0 {
             throw WorkbenchError.unprocessable(message: "dimensions must be > 0")
         }
+        if let vt = request.visionTokens, vt <= 0 {
+            throw WorkbenchError.unprocessable(message: "vision_tokens must be > 0")
+        }
 
         let resolved = try await resolveEmbeddingEngine(forModel: modelID)
         let engine = resolved.engine
@@ -1237,6 +1240,7 @@ public actor WorkbenchService: WorkbenchBackend {
 
             var parts: [EmbeddingPart] = []
             var itemWindowOpts: VideoWindowOptions? = nil
+            var itemAudioWindowOpts: AudioWindowOptions? = nil
             for (bIdx, block) in item.content.enumerated() {
                 switch block {
                 case .text(let s):
@@ -1274,6 +1278,19 @@ public actor WorkbenchService: WorkbenchBackend {
                             )
                         }
                         itemWindowOpts = explicitWin
+                    }
+                    if let explicitAudioWin = item.audioWindowsByBlockIndex[bIdx] {
+                        guard m.kind == "audio" else {
+                            throw WorkbenchError.unprocessable(
+                                message: "input[\(idx)]: audio windows applies to audio blocks only"
+                            )
+                        }
+                        guard item.content.count == 1 else {
+                            throw WorkbenchError.unprocessable(
+                                message: "input[\(idx)]: an item with audio windows must contain only that audio block"
+                            )
+                        }
+                        itemAudioWindowOpts = explicitAudioWin
                     }
                     let rawBytes: Data
                     if !m.dataBase64.isEmpty {
@@ -1317,17 +1334,22 @@ public actor WorkbenchService: WorkbenchBackend {
                     parts: parts,
                     promptName: item.promptName,
                     title: nil,
-                    videoWindows: itemWindowOpts
+                    videoWindows: itemWindowOpts,
+                    audioWindows: itemAudioWindowOpts,
+                    visionTokens: request.visionTokens
                 )
             } else {
                 embInput = EmbeddingInput(
                     parts: parts,
                     promptName: nil,
                     title: nil,
-                    videoWindows: itemWindowOpts
+                    videoWindows: itemWindowOpts,
+                    audioWindows: itemAudioWindowOpts,
+                    visionTokens: request.visionTokens
                 )
             }
             _ = try embInput.resolvedVideoWindows(itemIndex: idx)
+            _ = try embInput.resolvedAudioWindows(itemIndex: idx)
             embeddingInputs.append(embInput)
         }
 

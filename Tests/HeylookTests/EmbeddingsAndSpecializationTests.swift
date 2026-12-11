@@ -1,3 +1,4 @@
+import CoreGraphics
 import Darwin
 import Foundation
 import Testing
@@ -813,5 +814,122 @@ struct EmbeddingsAndSpecializationTests {
         let unit = try Matryoshka.validatedProject([3.0, 4.0, 0.0, 0.0], dimensions: 2)
         #expect(abs(unit[0] - 0.6) < 1e-5)
         #expect(abs(unit[1] - 0.8) < 1e-5)
+    }
+
+    @Test("POST /v1/embeddings enforces capability-gated vision_tokens, ANE bucket override, and symmetric audio_windows")
+    func testVisionTokensAndAudioWindowsWireAndANE() async throws {
+        let embEngine = TestDeterministicEmbeddingEngine(
+            modelID: "custom-emb-mlx",
+            knownPrompts: ["SearchQuery"],
+            maxWindowSeconds: 32.0,
+            simulatedVideoDurationSeconds: 26.0
+        )
+        let harness = try TestRouterHarness(embeddingEngine: embEngine)
+
+        // 1. vision_tokens validation: bool/<=0 -> 422; unsupported value -> 400; valid 280 -> 200
+        let boolVT = try await harness.sendJSON(
+            "POST",
+            "/v1/embeddings",
+            object: ["model": "custom-emb-mlx", "vision_tokens": true, "input": "hello"]
+        )
+        #expect(boolVT.status == 422)
+
+        let zeroVT = try await harness.sendJSON(
+            "POST",
+            "/v1/embeddings",
+            object: ["model": "custom-emb-mlx", "vision_tokens": 0, "input": "hello"]
+        )
+        #expect(zeroVT.status == 422)
+
+        let badVT = try await harness.sendJSON(
+            "POST",
+            "/v1/embeddings",
+            object: ["model": "custom-emb-mlx", "vision_tokens": 999, "input": "hello"]
+        )
+        #expect(badVT.status == 400)
+
+        let okVT = try await harness.sendJSON(
+            "POST",
+            "/v1/embeddings",
+            object: ["model": "custom-emb-mlx", "vision_tokens": 280, "input": "hello"]
+        )
+        #expect(okVT.status == 200)
+
+        // 2. audio_windows validation: sampling key on audio -> 422; >30s -> 400; valid {seconds:12, stride:6} -> 200
+        let dummyAudioB64 = Data("FAKE_WAV_BYTES".utf8).base64EncodedString()
+        let badAudioSampling = try await harness.sendJSON(
+            "POST",
+            "/v1/embeddings",
+            object: [
+                "model": "custom-emb-mlx",
+                "input": [[
+                    "content": [[
+                        "type": "audio",
+                        "source": ["type": "base64", "media_type": "audio/wav", "data": dummyAudioB64],
+                        "windows": ["seconds": 12.0, "sampling": "fps"],
+                    ]],
+                ]],
+            ]
+        )
+        #expect(badAudioSampling.status == 422)
+
+        let tooLongAudioWin = try await harness.sendJSON(
+            "POST",
+            "/v1/embeddings",
+            object: [
+                "model": "custom-emb-mlx",
+                "input": [[
+                    "content": [[
+                        "type": "audio",
+                        "source": ["type": "base64", "media_type": "audio/wav", "data": dummyAudioB64],
+                        "windows": ["seconds": 45.0],
+                    ]],
+                ]],
+            ]
+        )
+        #expect(tooLongAudioWin.status == 400)
+
+        let okAudioWin = try await harness.sendJSON(
+            "POST",
+            "/v1/embeddings",
+            object: [
+                "model": "custom-emb-mlx",
+                "dimensions": 128,
+                "input": [[
+                    "content": [[
+                        "type": "audio",
+                        "source": ["type": "base64", "media_type": "audio/wav", "data": dummyAudioB64],
+                        "windows": ["seconds": 12.0, "stride": 6.0],
+                    ]],
+                ]],
+            ]
+        )
+        #expect(okAudioWin.status == 200)
+        let audJSON = try TestFixtures.decodeJSONObject(okAudioWin.body)
+        let audRow = try #require((audJSON["data"] as? [[String: Any]])?.first)
+        let audWins = try #require(audRow["windows"] as? [[String: Any]])
+        // 26.0s clip with 12.0s window / 6.0s stride -> [0,12], [6,18], [12,24], [18,26]
+        #expect(audWins.count == 4)
+        #expect(audWins[0]["start"] as? Double == 0.0 && audWins[0]["end"] as? Double == 12.0)
+        #expect(audWins[3]["start"] as? Double == 18.0 && audWins[3]["end"] as? Double == 26.0)
+
+        // 3. ANECoreMLRuntime.prepareImagePixels forces 280-token (672x960) even on compact 672x480 input
+        let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+        let ctx = try #require(CGContext(
+            data: nil,
+            width: 672,
+            height: 480,
+            bitsPerComponent: 8,
+            bytesPerRow: 672 * 4,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        let cg = try #require(ctx.makeImage())
+        let autoPrep = try #require(ANECoreMLRuntime.prepareImagePixels(from: cg, forVideoBudget: false))
+        #expect(autoPrep.height == 480 && autoPrep.width == 672)
+        let forced280 = try #require(ANECoreMLRuntime.prepareImagePixels(from: cg, forVideoBudget: false, visionTokens: 280))
+        #expect(forced280.height == 672 && forced280.width == 960)
+        let forced140 = try #require(ANECoreMLRuntime.prepareImagePixels(from: cg, forVideoBudget: false, visionTokens: 140))
+        #expect(forced140.height == 480 && forced140.width == 672)
     }
 }

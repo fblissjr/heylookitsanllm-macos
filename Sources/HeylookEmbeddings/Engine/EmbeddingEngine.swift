@@ -124,19 +124,51 @@ public struct VideoWindowOptions: Codable, Sendable, Equatable {
     }
 }
 
+/// Requested temporal windowing options for a single audio block (symmetric with `VideoWindowOptions`).
+public struct AudioWindowOptions: Codable, Sendable, Equatable {
+    public let seconds: Double?
+    public let stride: Double?
+
+    public init(
+        seconds: Double? = nil,
+        stride: Double? = nil
+    ) {
+        self.seconds = seconds
+        self.stride = stride
+    }
+
+    public static func validated(
+        seconds: Double?,
+        stride: Double? = nil
+    ) throws -> AudioWindowOptions {
+        if let seconds, (!seconds.isFinite || seconds <= 0) {
+            throw EmbeddingValidationError.invalidWindowSeconds(seconds)
+        }
+        if let stride, (!stride.isFinite || stride <= 0) {
+            throw EmbeddingValidationError.invalidWindowStride(stride)
+        }
+        return AudioWindowOptions(seconds: seconds, stride: stride)
+    }
+}
+
 /// Typed validation errors for `/v1/embeddings` inputs and checkpoint/model constraints.
 public enum EmbeddingValidationError: LocalizedError, Sendable, Equatable {
     case unknownPromptName(itemIndex: Int, promptName: String, available: [String])
     case unsupportedDimensions(requested: Int, supported: [Int])
+    case unsupportedVisionTokens(requested: Int, supported: [Int])
     case unsupportedModality(itemIndex: Int, modality: String, supported: [String])
     case videoWindowsUnsupported(itemIndex: Int, detail: String)
     case videoWindowsExceedMaxSeconds(itemIndex: Int, requested: Double, maxSeconds: Double)
     case videoWindowsExceedMaxCount(itemIndex: Int, count: Int, maxWindows: Int)
+    case audioWindowsUnsupported(itemIndex: Int, detail: String)
+    case audioWindowsExceedMaxSeconds(itemIndex: Int, requested: Double, maxSeconds: Double)
+    case audioWindowsExceedMaxCount(itemIndex: Int, count: Int, maxWindows: Int)
     case invalidWindowSampling(String)
     case invalidWindowSeconds(Double)
     case invalidWindowStride(Double)
     case windowedVideoRequiresSingleVideoBlock(itemIndex: Int)
     case windowedVideoNonVideoBlock(itemIndex: Int, kind: ArtifactKind)
+    case windowedAudioRequiresSingleAudioBlock(itemIndex: Int)
     case invalidInput(statusCode: Int, detail: String)
 
     public var statusCode: Int {
@@ -145,16 +177,21 @@ public enum EmbeddingValidationError: LocalizedError, Sendable, Equatable {
              .invalidWindowSeconds,
              .invalidWindowStride,
              .windowedVideoRequiresSingleVideoBlock,
-             .windowedVideoNonVideoBlock:
+             .windowedVideoNonVideoBlock,
+             .windowedAudioRequiresSingleAudioBlock:
             return 422
         case let .invalidInput(statusCode, _):
             return statusCode
         case .unknownPromptName,
              .unsupportedDimensions,
+             .unsupportedVisionTokens,
              .unsupportedModality,
              .videoWindowsUnsupported,
              .videoWindowsExceedMaxSeconds,
-             .videoWindowsExceedMaxCount:
+             .videoWindowsExceedMaxCount,
+             .audioWindowsUnsupported,
+             .audioWindowsExceedMaxSeconds,
+             .audioWindowsExceedMaxCount:
             return 400
         }
     }
@@ -170,6 +207,11 @@ public enum EmbeddingValidationError: LocalizedError, Sendable, Equatable {
             return "input[\(itemIndex)]: unknown prompt_name '\(promptName)'"
         case let .unsupportedDimensions(_, supported):
             return "Unsupported dimensions; choose \(supported)"
+        case let .unsupportedVisionTokens(requested, supported):
+            if supported.isEmpty {
+                return "Model does not support vision_tokens"
+            }
+            return "Unsupported vision_tokens (\(requested)); choose \(supported)"
         case let .unsupportedModality(itemIndex, modality, _):
             return "input[\(itemIndex)]: unsupported modality '\(modality)'"
         case let .videoWindowsUnsupported(itemIndex, detail):
@@ -178,16 +220,24 @@ public enum EmbeddingValidationError: LocalizedError, Sendable, Equatable {
             return "input[\(itemIndex)]: windows.seconds exceeds \(maxSeconds)"
         case let .videoWindowsExceedMaxCount(itemIndex, count, maxWindows):
             return "input[\(itemIndex)]: video windows count (\(count)) exceeds max_windows (\(maxWindows)); increase windows.stride or windows.seconds"
+        case let .audioWindowsUnsupported(itemIndex, detail):
+            return "input[\(itemIndex)]: \(detail)"
+        case let .audioWindowsExceedMaxSeconds(itemIndex, _, maxSeconds):
+            return "input[\(itemIndex)]: audio windows.seconds exceeds \(maxSeconds)"
+        case let .audioWindowsExceedMaxCount(itemIndex, count, maxWindows):
+            return "input[\(itemIndex)]: audio windows count (\(count)) exceeds max_windows (\(maxWindows)); increase windows.stride or windows.seconds"
         case let .invalidWindowSampling(raw):
             return "Invalid video window sampling '\(raw)'; expected 'fps' or 'content'"
         case let .invalidWindowSeconds(seconds):
-            return "Invalid video window seconds (\(seconds)); must be > 0"
+            return "Invalid window seconds (\(seconds)); must be > 0"
         case let .invalidWindowStride(stride):
-            return "Invalid video window stride (\(stride)); must be > 0"
+            return "Invalid window stride (\(stride)); must be > 0"
         case let .windowedVideoRequiresSingleVideoBlock(itemIndex):
             return "input[\(itemIndex)]: an item with video windows must contain only that video block"
         case let .windowedVideoNonVideoBlock(itemIndex, kind):
-            return "input[\(itemIndex)]: windows applies to video blocks only (got '\(kind.rawValue)')"
+            return "input[\(itemIndex)]: windows applies to video or audio blocks only (got '\(kind.rawValue)')"
+        case let .windowedAudioRequiresSingleAudioBlock(itemIndex):
+            return "input[\(itemIndex)]: an item with audio windows must contain only that audio block"
         case let .invalidInput(_, detail):
             return detail
         }
@@ -254,6 +304,8 @@ public struct EmbeddingInput: Sendable, Equatable {
     public let promptName: String?
     public let usesExplicitPromptName: Bool
     public let videoWindows: VideoWindowOptions?
+    public let audioWindows: AudioWindowOptions?
+    public let visionTokens: Int?
 
     public init(parts: [EmbeddingPart], task: EmbeddingTask = .document, title: String? = nil) {
         self.parts = parts
@@ -262,15 +314,20 @@ public struct EmbeddingInput: Sendable, Equatable {
         self.promptName = task.promptName
         self.usesExplicitPromptName = false
         self.videoWindows = nil
+        self.audioWindows = nil
+        self.visionTokens = nil
     }
 
-    /// Explicit wire/API initializer where `promptName == nil` applies NO task prefix at all
-    /// and `videoWindows` carries validated `{seconds?, sampling}` parameters.
+    /// Explicit wire/API initializer where `promptName == nil` applies NO task prefix at all,
+    /// `videoWindows` / `audioWindows` carry validated temporal window options, and optional
+    /// `visionTokens` overrides the per-image soft-token budget.
     public init(
         parts: [EmbeddingPart],
         promptName: String?,
         title: String? = nil,
         videoWindows: VideoWindowOptions? = nil,
+        audioWindows: AudioWindowOptions? = nil,
+        visionTokens: Int? = nil,
         task: EmbeddingTask = .none
     ) {
         self.parts = parts
@@ -279,6 +336,8 @@ public struct EmbeddingInput: Sendable, Equatable {
         self.promptName = promptName
         self.usesExplicitPromptName = true
         self.videoWindows = videoWindows
+        self.audioWindows = audioWindows
+        self.visionTokens = visionTokens
     }
 
     public static func text(_ value: String, task: EmbeddingTask, title: String? = nil) -> EmbeddingInput {
@@ -349,6 +408,25 @@ public struct EmbeddingInput: Sendable, Equatable {
         }
 
         return VideoWindowOptions(seconds: nil, sampling: sampling)
+    }
+
+    /// Resolves and structurally validates requested audio windows for this item.
+    public func resolvedAudioWindows(itemIndex: Int = 0) throws -> AudioWindowOptions? {
+        guard let explicit = audioWindows else { return nil }
+        guard parts.count == 1,
+              case let .media(kind, _, _, _, _) = parts[0] else {
+            throw EmbeddingValidationError.windowedAudioRequiresSingleAudioBlock(itemIndex: itemIndex)
+        }
+        guard kind == .audio else {
+            throw EmbeddingValidationError.windowedVideoNonVideoBlock(itemIndex: itemIndex, kind: kind)
+        }
+        if let seconds = explicit.seconds, !seconds.isFinite || seconds <= 0 {
+            throw EmbeddingValidationError.invalidWindowSeconds(seconds)
+        }
+        if let stride = explicit.stride, !stride.isFinite || stride <= 0 {
+            throw EmbeddingValidationError.invalidWindowStride(stride)
+        }
+        return explicit
     }
 }
 
@@ -547,6 +625,8 @@ public enum EmbeddingEngineError: LocalizedError, Sendable, Equatable {
 public struct EmbeddingRequestLimits: Codable, Sendable, Equatable {
     public static let maxItems: Int = 16
     public static let maxVideoWindows: Int = 256
+    public static let maxAudioWindows: Int = 256
+    public static let gemma2VisionTokens: [Int] = [70, 140, 280, 560, 1120]
     public static let maxBlocksPerItem: Int = 32
     public static let maxTextChars: Int = 131_072
     public static let maxImageOrAudioBytes: Int = 32 * 1024 * 1024

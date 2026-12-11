@@ -401,12 +401,42 @@ public struct EmbeddingWireRequest: Sendable, Equatable {
         public let promptName: String?
         public let hasExplicitPromptName: Bool
         public let videoWindowsByBlockIndex: [Int: VideoWindowOptions]
+        public let audioWindowsByBlockIndex: [Int: AudioWindowOptions]
         public let hasInvalidMediaMIME: String?
+
+        public init(
+            content: [MessagesRequest.MessageTurn.ContentPart],
+            promptName: String?,
+            hasExplicitPromptName: Bool,
+            videoWindowsByBlockIndex: [Int: VideoWindowOptions],
+            audioWindowsByBlockIndex: [Int: AudioWindowOptions] = [:],
+            hasInvalidMediaMIME: String?
+        ) {
+            self.content = content
+            self.promptName = promptName
+            self.hasExplicitPromptName = hasExplicitPromptName
+            self.videoWindowsByBlockIndex = videoWindowsByBlockIndex
+            self.audioWindowsByBlockIndex = audioWindowsByBlockIndex
+            self.hasInvalidMediaMIME = hasInvalidMediaMIME
+        }
     }
 
     public let model: String
     public let items: [Item]
     public let dimensions: Int?
+    public let visionTokens: Int?
+
+    public init(
+        model: String,
+        items: [Item],
+        dimensions: Int? = nil,
+        visionTokens: Int? = nil
+    ) {
+        self.model = model
+        self.items = items
+        self.dimensions = dimensions
+        self.visionTokens = visionTokens
+    }
 }
 
 public struct EmbeddingWireResponse: Codable, Sendable, Equatable {

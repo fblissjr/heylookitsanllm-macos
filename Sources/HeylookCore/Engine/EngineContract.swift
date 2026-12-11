@@ -429,6 +429,36 @@ public struct EngineEmbeddingVideoWindows: Codable, Sendable, Equatable {
     }
 }
 
+/// Audio windowing capabilities reported on `embedding.audio_windows`.
+public struct EngineEmbeddingAudioWindows: Codable, Sendable, Equatable {
+    public let maxSeconds: Double
+    public let supportsStride: Bool
+    public let maxWindows: Int
+
+    enum CodingKeys: String, CodingKey {
+        case maxSeconds = "max_seconds"
+        case supportsStride = "supports_stride"
+        case maxWindows = "max_windows"
+    }
+
+    public init(
+        maxSeconds: Double = 30.0,
+        supportsStride: Bool = true,
+        maxWindows: Int = 256
+    ) {
+        self.maxSeconds = maxSeconds
+        self.supportsStride = supportsStride
+        self.maxWindows = maxWindows
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.maxSeconds = try container.decode(Double.self, forKey: .maxSeconds)
+        self.supportsStride = try container.decodeIfPresent(Bool.self, forKey: .supportsStride) ?? true
+        self.maxWindows = try container.decodeIfPresent(Int.self, forKey: .maxWindows) ?? 256
+    }
+}
+
 /// Request ceiling contract reported on `embedding.limits`.
 public struct EngineEmbeddingLimits: Codable, Sendable, Equatable {
     public let maxBatchSize: Int
@@ -466,6 +496,8 @@ public struct EngineEmbeddingFacts: Codable, Sendable, Equatable {
     public let normalization: String
     public let videoAudio: String?
     public let videoWindows: EngineEmbeddingVideoWindows?
+    public let audioWindows: EngineEmbeddingAudioWindows?
+    public let visionTokens: [Int]?
     public let limits: EngineEmbeddingLimits?
     public let provenance: String
     public let loadProfile: [String: Int]?
@@ -480,6 +512,8 @@ public struct EngineEmbeddingFacts: Codable, Sendable, Equatable {
         case normalization
         case videoAudio = "video_audio"
         case videoWindows = "video_windows"
+        case audioWindows = "audio_windows"
+        case visionTokens = "vision_tokens"
         case limits
         case provenance
         case loadProfile = "load_profile"
@@ -495,6 +529,8 @@ public struct EngineEmbeddingFacts: Codable, Sendable, Equatable {
         normalization: String = "l2",
         videoAudio: String? = "separate_audio_block",
         videoWindows: EngineEmbeddingVideoWindows? = nil,
+        audioWindows: EngineEmbeddingAudioWindows? = nil,
+        visionTokens: [Int]? = nil,
         limits: EngineEmbeddingLimits? = nil,
         provenance: String = "model_files_and_architecture_contract",
         loadProfile: [String: Int]? = nil,
@@ -508,6 +544,8 @@ public struct EngineEmbeddingFacts: Codable, Sendable, Equatable {
         self.normalization = normalization
         self.videoAudio = videoAudio
         self.videoWindows = videoWindows
+        self.audioWindows = audioWindows
+        self.visionTokens = visionTokens
         self.limits = limits
         self.provenance = provenance
         self.loadProfile = loadProfile

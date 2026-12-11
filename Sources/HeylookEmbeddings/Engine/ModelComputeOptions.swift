@@ -301,6 +301,65 @@ public enum ANETowerInspector {
         return nil
     }
 
+    /// Derives canonical `EmbeddingGemma 2` vision soft-token tiers (`70, 140, 280, 560, 1120`)
+    /// supported by a compiled `EmbeddingGemma2VisionANE.mlmodelc` bundle from its `metadata.json`.
+    public static func visionTokenBuckets(
+        in checkpointDirectory: URL = NativeMLXEmbeddingGemma2.defaultCheckpointURL
+    ) -> [Int] {
+        guard let bundleURL = locateBundle(for: .visionEncoder, in: checkpointDirectory) else {
+            return []
+        }
+        let metaURL = bundleURL.appendingPathComponent("metadata.json")
+        guard let data = try? Data(contentsOf: metaURL),
+              let parsed = try? JSONSerialization.jsonObject(with: data)
+        else {
+            return [140, 280]
+        }
+        let entries: [[String: Any]]
+        if let arr = parsed as? [[String: Any]] {
+            entries = arr
+        } else if let dict = parsed as? [String: Any] {
+            entries = [dict]
+        } else {
+            return [140, 280]
+        }
+        var shapes: [[Int]] = []
+        for entry in entries {
+            guard let inputs = entry["inputSchema"] as? [[String: Any]] else { continue }
+            for inp in inputs where (inp["name"] as? String) == "pixels" {
+                if let enumStr = inp["enumeratedShapes"] as? String,
+                   let enumData = enumStr.data(using: .utf8),
+                   let parsedShapes = try? JSONSerialization.jsonObject(with: enumData) as? [[Any]] {
+                    for s in parsedShapes where s.count >= 4 {
+                        if let h = (s[2] as? NSNumber)?.intValue,
+                           let w = (s[3] as? NSNumber)?.intValue,
+                           h > 0, w > 0 {
+                            shapes.append([h, w])
+                        }
+                    }
+                } else if let shapeStr = inp["shape"] as? String,
+                          let shapeData = shapeStr.data(using: .utf8),
+                          let s = try? JSONSerialization.jsonObject(with: shapeData) as? [Any],
+                          s.count >= 4,
+                          let h = (s[2] as? NSNumber)?.intValue,
+                          let w = (s[3] as? NSNumber)?.intValue,
+                          h > 0, w > 0 {
+                    shapes.append([h, w])
+                }
+            }
+        }
+        guard !shapes.isEmpty else { return [140, 280] }
+        let canonical = EmbeddingRequestLimits.gemma2VisionTokens
+        var tiers = Set<Int>()
+        for hw in shapes {
+            let tokens = (hw[0] / 48) * (hw[1] / 48)
+            if let tier = canonical.first(where: { $0 >= tokens }) {
+                tiers.insert(tier)
+            }
+        }
+        return tiers.isEmpty ? [140, 280] : tiers.sorted()
+    }
+
     /// Reads the exact supported `packed_input` sequence lengths from a compiled
     /// Parses Multi-Function MLProgram sequence-length functions (`functions: [{name, inputSchema}]`)
     /// from `EmbeddingGemma2TextANE.mlmodelc/metadata.json`, returning `[seqLen: functionName]`.
@@ -666,39 +725,50 @@ public actor ANECoreMLRuntime {
 
     /// Selects the closest aspect-preserving `(height, width)` bucket in `supportedVisionBuckets`
     /// and decodes upright sRGB `[1, 3, height, width]` pixels in `[0, 1]` (applying EXIF orientation).
+    /// When `visionTokens` is explicitly supplied (`140` or `280`), forces that bucket tier instead of
+    /// inferring compact vs. large from source pixel dimensions.
     public static func prepareImagePixels(
         from imageURL: URL,
-        forVideoBudget: Bool = false
+        forVideoBudget: Bool = false,
+        visionTokens: Int? = nil
     ) -> (pixels: [Float], height: Int, width: Int)? {
         guard let src = CGImageSourceCreateWithURL(imageURL as CFURL, nil) else {
             return nil
         }
-        let maxEdge = forVideoBudget ? 672 : 960
+        let forceCompact = (visionTokens == 140)
+        let forceLarge = (visionTokens == 280)
+        let maxEdge = (forceCompact || (forVideoBudget && !forceLarge)) ? 672 : 960
         let thumbOptions: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceThumbnailMaxPixelSize: maxEdge,
         ]
         if let oriented = CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOptions as CFDictionary) {
-            return prepareImagePixels(from: oriented, forVideoBudget: forVideoBudget)
+            return prepareImagePixels(from: oriented, forVideoBudget: forVideoBudget, visionTokens: visionTokens)
         }
         guard let cgImage = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
             return nil
         }
-        return prepareImagePixels(from: cgImage, forVideoBudget: forVideoBudget)
+        return prepareImagePixels(from: cgImage, forVideoBudget: forVideoBudget, visionTokens: visionTokens)
     }
 
     public static func prepareImagePixels(
         from cgImage: CGImage,
-        forVideoBudget: Bool = false
+        forVideoBudget: Bool = false,
+        visionTokens: Int? = nil
     ) -> (pixels: [Float], height: Int, width: Int)? {
         let srcW = max(1, cgImage.width)
         let srcH = max(1, cgImage.height)
         let aspect = Double(srcW) / Double(srcH)
 
-        // Avoid upscaling compact images (e.g. <=672px webcam frames/portraits) into
-        // the 280-token buckets where ANE attention spills past SRAM (~8x slower).
-        let useCompactBucket = forVideoBudget || (max(srcW, srcH) <= 672 && (srcW * srcH) <= 480 * 672)
+        // When `visionTokens` is explicitly passed (`140` or `280`), honor it verbatim; otherwise
+        // avoid upscaling compact images (<=672px) into 280-token buckets.
+        let useCompactBucket: Bool
+        if let visionTokens {
+            useCompactBucket = visionTokens <= 140
+        } else {
+            useCompactBucket = forVideoBudget || (max(srcW, srcH) <= 672 && (srcW * srcH) <= 480 * 672)
+        }
         let (targetH, targetW): (Int, Int)
         if useCompactBucket {
             if aspect > 1.15 {

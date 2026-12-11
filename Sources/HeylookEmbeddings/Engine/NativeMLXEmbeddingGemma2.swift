@@ -560,6 +560,7 @@ public actor HybridLocalEmbeddingEngine: EmbeddingEngine {
 
     public nonisolated let descriptor: NativeMLXEmbeddingGemma2.CheckpointDescriptor
     public nonisolated let aneTextSequenceBuckets: [Int]
+    public nonisolated let aneVisionTokenBuckets: [Int]
     private let aneRuntime: ANECoreMLRuntime
     private let pieceTokenizer: CheckpointPieceTokenizer?
 
@@ -605,6 +606,7 @@ public actor HybridLocalEmbeddingEngine: EmbeddingEngine {
         self.hasCompiledANEVision = ANETowerInspector.locateBundle(for: .visionEncoder, in: checkpointURL) != nil
         self.hasCompiledANEAudio = ANETowerInspector.locateBundle(for: .audioEncoder, in: checkpointURL) != nil
         self.aneTextSequenceBuckets = ANETowerInspector.textSequenceBuckets(in: checkpointURL)
+        self.aneVisionTokenBuckets = ANETowerInspector.visionTokenBuckets(in: checkpointURL)
         self.modelID = checkpointURL.lastPathComponent
         self.aneRuntime = ANECoreMLRuntime(checkpointDirectory: checkpointURL)
         self.pieceTokenizer = CheckpointPieceTokenizer.load(from: checkpointURL)
@@ -657,10 +659,19 @@ public actor HybridLocalEmbeddingEngine: EmbeddingEngine {
         var validatedPlans: [(
             promptPrefix: String,
             promptName: String?,
-            windowOptions: VideoWindowOptions?
+            windowOptions: VideoWindowOptions?,
+            audioWindowOptions: AudioWindowOptions?
         )] = []
         validatedPlans.reserveCapacity(inputs.count)
         for (idx, item) in inputs.enumerated() {
+            if let vt = item.visionTokens {
+                guard !aneVisionTokenBuckets.isEmpty && aneVisionTokenBuckets.contains(vt) else {
+                    throw EmbeddingValidationError.unsupportedVisionTokens(
+                        requested: vt,
+                        supported: aneVisionTokenBuckets
+                    )
+                }
+            }
             let winOpts = try item.resolvedVideoWindows(itemIndex: idx)
             if let winOpts {
                 guard supportedModalities.contains("video") else {
@@ -678,6 +689,23 @@ public actor HybridLocalEmbeddingEngine: EmbeddingEngine {
                     )
                 }
             }
+            let audioWinOpts = try item.resolvedAudioWindows(itemIndex: idx)
+            if let audioWinOpts {
+                guard supportedModalities.contains("audio") else {
+                    throw EmbeddingValidationError.unsupportedModality(
+                        itemIndex: idx,
+                        modality: "audio",
+                        supported: supportedModalities
+                    )
+                }
+                if let secs = audioWinOpts.seconds, secs > ArtifactProcessor.audioWindowSeconds {
+                    throw EmbeddingValidationError.audioWindowsExceedMaxSeconds(
+                        itemIndex: idx,
+                        requested: secs,
+                        maxSeconds: ArtifactProcessor.audioWindowSeconds
+                    )
+                }
+            }
             for part in item.parts {
                 if case let .media(kind, _, _, _, _) = part,
                    !supportedModalities.contains(kind.rawValue) {
@@ -689,7 +717,7 @@ public actor HybridLocalEmbeddingEngine: EmbeddingEngine {
                 }
             }
             let promptRes = try descriptor.resolvePrompt(for: item, itemIndex: idx)
-            validatedPlans.append((promptRes.prefix, promptRes.promptName, winOpts))
+            validatedPlans.append((promptRes.prefix, promptRes.promptName, winOpts, audioWinOpts))
         }
 
         guard hasCompiledANETowers else {
@@ -731,6 +759,43 @@ public actor HybridLocalEmbeddingEngine: EmbeddingEngine {
                         }
                     }
                 }
+            }
+
+            if let audioWinOpts = plan.audioWindowOptions {
+                let pcm: [Float]
+                if case let .media(.audio, mimeType, data, url, _) = item.parts.first {
+                    if let url {
+                        pcm = try await ArtifactProcessor.decodeMonoPCM(for: url)
+                    } else if let data {
+                        pcm = try await ArtifactProcessor.decodeMonoPCM(from: data, mimeType: mimeType)
+                    } else {
+                        pcm = []
+                    }
+                } else {
+                    pcm = []
+                }
+                guard !pcm.isEmpty else {
+                    throw EmbeddingValidationError.invalidInput(
+                        statusCode: 400,
+                        detail: "input[\(idx)]: audio payload could not be decoded to PCM"
+                    )
+                }
+                let audioRes = try await embedAudioWindowsOnANE(
+                    pcm: pcm,
+                    windowOptions: audioWinOpts,
+                    promptPrefix: plan.promptPrefix,
+                    targetDim: targetDim,
+                    itemIndex: idx
+                )
+                outputs.append(
+                    EmbeddedOutput(
+                        vector: audioRes.primary,
+                        windows: audioRes.windows,
+                        inputTokens: audioRes.tokenCount > 0 ? audioRes.tokenCount : nil,
+                        promptName: plan.promptName
+                    )
+                )
+                continue
             }
 
             guard let aneRes = try await tryEmbedItemOnANE(
@@ -816,6 +881,149 @@ public actor HybridLocalEmbeddingEngine: EmbeddingEngine {
             )
         }
         return outputs
+    }
+
+    private func embedAudioSliceOnANE(
+        pcmSlice: [Float],
+        promptPrefix: String,
+        targetDim: Int,
+        itemIndex: Int
+    ) async throws -> (vector: [Float], tokenCount: Int)? {
+        guard let pieceTokenizer else { return nil }
+        let audioUnit: TowerComputeUnit = computeOptions.audioEncoder == .mlxGPU
+            ? .cpuAndNeuralEngine
+            : computeOptions.audioEncoder
+        let textUnit: TowerComputeUnit = computeOptions.textBackbone == .mlxGPU
+            ? .cpuAndNeuralEngine
+            : computeOptions.textBackbone
+
+        guard let mel = ANECoreMLRuntime.computeAudioLogMel(pcmSamples: pcmSlice, padToSSCPStride: true),
+              let encAudio = try await aneRuntime.encodeAudio(
+                  melFeatures: mel.features,
+                  frameCount: mel.frameCount,
+                  unit: audioUnit
+              )
+        else { return nil }
+
+        var tokenIDs: [Int] = [pieceTokenizer.bosTokenID]
+        if !promptPrefix.isEmpty {
+            tokenIDs.append(contentsOf: pieceTokenizer.encode(promptPrefix))
+        }
+        tokenIDs.append(descriptor.boaTokenID)
+        tokenIDs.append(contentsOf: repeatElement(descriptor.audioTokenID, count: encAudio.tokenCount))
+        tokenIDs.append(descriptor.eoaTokenID)
+        tokenIDs.append(pieceTokenizer.eosTokenID)
+
+        if tokenIDs.count > effectiveMaxInputTokens {
+            throw EmbeddingValidationError.invalidInput(
+                statusCode: 400,
+                detail: "input[\(itemIndex)]: expanded audio window has \(tokenIDs.count) tokens; ANE limit is \(effectiveMaxInputTokens)"
+            )
+        }
+        guard let vec = try await aneRuntime.encodeTextAndFuse(
+            tokenIDs: tokenIDs,
+            softTokens: encAudio.softTokens,
+            softTokenIDs: [descriptor.imageTokenID, descriptor.videoTokenID, descriptor.audioTokenID],
+            unit: textUnit,
+            dimensions: targetDim
+        ) else {
+            return nil
+        }
+        return (vec, tokenIDs.count)
+    }
+
+    private func embedAudioWindowsOnANE(
+        pcm: [Float],
+        windowOptions: AudioWindowOptions,
+        promptPrefix: String,
+        targetDim: Int,
+        itemIndex: Int
+    ) async throws -> (primary: [Float], windows: [VideoWindowEmbeddingResult], tokenCount: Int) {
+        let sr = Double(ArtifactProcessor.audioSampleRate)
+        let duration = Double(pcm.count) / sr
+        let winSeconds = windowOptions.seconds ?? ArtifactProcessor.audioWindowSeconds
+        let ranges = WindowPlanner.consecutiveRanges(
+            duration: duration,
+            windowSeconds: winSeconds,
+            strideSeconds: windowOptions.stride
+        )
+        if ranges.count > EmbeddingRequestLimits.maxAudioWindows {
+            throw EmbeddingValidationError.audioWindowsExceedMaxCount(
+                itemIndex: itemIndex,
+                count: ranges.count,
+                maxWindows: EmbeddingRequestLimits.maxAudioWindows
+            )
+        }
+
+        var totalTokens = 0
+        var windows = [VideoWindowEmbeddingResult]()
+        windows.reserveCapacity(ranges.count)
+        for (lo, hi) in ranges {
+            try Task.checkCancellation()
+            let sIdx = max(0, Int((lo * sr).rounded()))
+            let eIdx = min(pcm.count, Int((min(hi, lo + ArtifactProcessor.audioWindowSeconds) * sr).rounded()))
+            guard eIdx > sIdx else { continue }
+            let slice = Array(pcm[sIdx..<eIdx])
+            let roundedStart = (lo * 1000).rounded() / 1000
+            let roundedEnd = (hi * 1000).rounded() / 1000
+            guard let res = try await embedAudioSliceOnANE(
+                pcmSlice: slice,
+                promptPrefix: promptPrefix,
+                targetDim: targetDim,
+                itemIndex: itemIndex
+            ) else {
+                throw EmbeddingEngineError.runtimeUnavailable(
+                    "Failed to encode audio window (\(roundedStart)s-\(roundedEnd)s) on ANE."
+                )
+            }
+            totalTokens += res.tokenCount
+            windows.append(
+                VideoWindowEmbeddingResult(
+                    start: roundedStart,
+                    end: roundedEnd,
+                    frameTimes: [],
+                    vector: res.vector
+                )
+            )
+        }
+        guard !windows.isEmpty else {
+            throw EmbeddingValidationError.invalidInput(
+                statusCode: 400,
+                detail: "input[\(itemIndex)]: audio produced zero encodable windows"
+            )
+        }
+
+        let primary: [Float]
+        if duration <= ArtifactProcessor.audioWindowSeconds + 1e-6 {
+            if windows.count == 1 && abs(windows[0].start) < 1e-6 && abs(windows[0].end - duration) < 1e-2 {
+                primary = windows[0].vector
+            } else {
+                guard let fullRes = try await embedAudioSliceOnANE(
+                    pcmSlice: pcm,
+                    promptPrefix: promptPrefix,
+                    targetDim: targetDim,
+                    itemIndex: itemIndex
+                ) else {
+                    throw EmbeddingEngineError.runtimeUnavailable("Failed to encode whole audio clip on ANE.")
+                }
+                totalTokens += fullRes.tokenCount
+                primary = fullRes.vector
+            }
+        } else {
+            // Clips > 30s exceed AudioANE's 30s window: L2-normalized mean of all window embeddings.
+            var mean = [Float](repeating: 0, count: targetDim)
+            for win in windows {
+                for d in 0..<min(targetDim, win.vector.count) {
+                    mean[d] += win.vector[d]
+                }
+            }
+            let inv = 1.0 / Float(windows.count)
+            for d in 0..<targetDim {
+                mean[d] *= inv
+            }
+            primary = try Matryoshka.validatedProject(mean, dimensions: targetDim)
+        }
+        return (primary, windows, totalTokens)
     }
 
     private func tryEmbedVideoFramesOnANE(
@@ -995,7 +1203,11 @@ public actor HybridLocalEmbeddingEngine: EmbeddingEngine {
                 }
 
                 if kind == .image {
-                    guard let prep = ANECoreMLRuntime.prepareImagePixels(from: mediaURL, forVideoBudget: false),
+                    guard let prep = ANECoreMLRuntime.prepareImagePixels(
+                              from: mediaURL,
+                              forVideoBudget: false,
+                              visionTokens: item.visionTokens
+                          ),
                           let enc = try await aneRuntime.encodeVision(
                               pixels: prep.pixels,
                               height: prep.height,
@@ -1964,7 +2176,11 @@ public actor MLXSwiftLMEmbeddingGemma2Engine: EmbeddingEngine {
                 }
 
             case .image(let imageURL):
-                guard let imgPrep = ANECoreMLRuntime.prepareImagePixels(from: imageURL, forVideoBudget: false),
+                guard let imgPrep = ANECoreMLRuntime.prepareImagePixels(
+                          from: imageURL,
+                          forVideoBudget: false,
+                          visionTokens: prep.item.visionTokens
+                      ),
                       let encoded = try await aneRuntime.encodeVision(
                           pixels: imgPrep.pixels,
                           height: imgPrep.height,
