@@ -30,7 +30,7 @@ Defined in `Sources/HeylookEmbeddings/Engine/EmbeddingModelFacts.swift`:
 ## 4.3 `ANECoreMLRuntime`, Limits & Media Preprocessing
 
 - **Vision Buckets (`ANECoreMLRuntime` in `ModelComputeOptions.swift`)**: Aspect-preserving upright EXIF-oriented `CGImage` rendering into compiled CoreML Vision buckets (`[480, 672]`, `[672, 480]`, `[528, 528]` for video budgets; `[672, 960]`, `[960, 672]`, `[768, 768]` for standalone images) with sRGB `[1, 3, H, W]` `[0, 1]` normalization.
-- **Audio Tower**: 16 kHz mono PCM resampled into `30s` windows (`750`-token output ceiling after `conv0`/`conv1` subsampling).
+- **Audio Tower**: 16 kHz mono PCM decoded in-RAM for standard/streaming (`0xFFFFFFFF`) RIFF/WAVE containers (with MIME-derived temp-file fallback for compressed containers), tail-padded to `640`-sample (`40 ms`) SSCP stride multiples, and transformed via `Gemma4AudioFeatureExtractor`-matched HTK log-mel (`frame_length=320`, `160`-sample semicausal left pad, `frame_length + 1` unfold count, `preemphasis=0.0`, magnitude `|STFT|`, `0..8000 Hz`, `log(mel + 1e-3)`) up to `30s` (`2,999` mel frames -> `750`-token output ceiling). Non-finite PCM, ANE soft tokens, and output vectors are rejected via `Matryoshka.validatedProject`.
 - **Strict Request Limits (`EmbeddingRequestLimits` in `EmbeddingEngine.swift`)**:
   - Max **`16`** items per request, **`32`** content blocks per item, **`131,072`** text characters per text block, **`32 MiB`** per decoded image/audio blob, and **`256 MiB`** aggregate video payload budget per request, enforced via `EmbeddingValidationError` (`400` / `413`).
 - **Indexing Pipelines (`ArtifactProcessor` + `WindowPlanner` + `FolderWatcher` + `IndexCoordinator`)**:

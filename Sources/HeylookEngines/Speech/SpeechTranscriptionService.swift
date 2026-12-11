@@ -503,109 +503,13 @@ public actor SpeechTranscriptionService {
         return []
     }
 
-    /// Parses standard RIFF/WAVE containers by walking subchunks (`fmt `, `FLLR`, `JUNK`, `LIST`, `data`)
-    /// rather than assuming a fixed 44-byte header offset.
+    /// Parses standard and streaming (`0xFFFFFFFF` sizes) RIFF/WAVE containers by walking subchunks
+    /// (`fmt `, `FLLR`, `JUNK`, `LIST`, `data`) rather than assuming a fixed 44-byte header offset.
     public static func decodeRIFFChunksMonoPCM(
         from data: Data,
         targetSampleRate: Int = 16_000
     ) -> [Float]? {
-        guard data.count >= 12,
-              String(decoding: data.prefix(4), as: UTF8.self) == "RIFF",
-              String(decoding: data.subdata(in: 8..<12), as: UTF8.self) == "WAVE"
-        else { return nil }
-
-        func readUInt16LE(_ offset: Int) -> UInt16 {
-            UInt16(data[offset]) | (UInt16(data[offset + 1]) << 8)
-        }
-        func readUInt32LE(_ offset: Int) -> UInt32 {
-            UInt32(data[offset])
-                | (UInt32(data[offset + 1]) << 8)
-                | (UInt32(data[offset + 2]) << 16)
-                | (UInt32(data[offset + 3]) << 24)
-        }
-
-        var audioFormat: UInt16 = 1
-        var channels: Int = 1
-        var srcSampleRate: Int = 16_000
-        var bitsPerSample: Int = 16
-        var dataRange: Range<Int>?
-
-        var cursor = 12
-        while cursor + 8 <= data.count {
-            let chunkID = String(decoding: data.subdata(in: cursor..<(cursor + 4)), as: UTF8.self)
-            let rawChunkSize = Int(readUInt32LE(cursor + 4))
-            let payloadStart = cursor + 8
-            let clampedEnd = min(data.count, payloadStart + max(0, rawChunkSize))
-
-            if chunkID == "fmt " && clampedEnd - payloadStart >= 16 {
-                audioFormat = readUInt16LE(payloadStart)
-                channels = max(1, Int(readUInt16LE(payloadStart + 2)))
-                srcSampleRate = max(1_000, Int(readUInt32LE(payloadStart + 4)))
-                bitsPerSample = max(8, Int(readUInt16LE(payloadStart + 14)))
-                if audioFormat == 0xFFFE && clampedEnd - payloadStart >= 26 {
-                    audioFormat = readUInt16LE(payloadStart + 24)
-                }
-            } else if chunkID == "data" {
-                dataRange = payloadStart..<clampedEnd
-                break
-            }
-
-            let paddedSize = rawChunkSize + (rawChunkSize % 2)
-            guard paddedSize >= 0, payloadStart + paddedSize > cursor else { break }
-            cursor = payloadStart + paddedSize
-        }
-
-        guard let resolvedRange = dataRange else {
-            return nil
-        }
-
-        let bytesPerSample = max(1, bitsPerSample / 8)
-        let frameStride = bytesPerSample * channels
-        let frameCount = resolvedRange.count / frameStride
-        guard frameCount > 0 else { return [] }
-
-        guard audioFormat == 1 || audioFormat == 3 else { return nil }
-
-        var mono = [Float]()
-        mono.reserveCapacity(frameCount)
-        for frame in 0..<frameCount {
-            let frameBase = resolvedRange.lowerBound + frame * frameStride
-            var accum: Float = 0
-            for ch in 0..<channels {
-                let off = frameBase + ch * bytesPerSample
-                let sample: Float
-                if audioFormat == 3 && bytesPerSample == 4 {
-                    let bits = readUInt32LE(off)
-                    sample = Float(bitPattern: bits)
-                } else if bytesPerSample == 1 {
-                    sample = (Float(data[off]) - 128.0) / 128.0
-                } else if bytesPerSample == 2 {
-                    let s16 = Int16(bitPattern: readUInt16LE(off))
-                    sample = Float(s16) / 32768.0
-                } else if bytesPerSample == 3 {
-                    let b0 = Int32(data[off])
-                    let b1 = Int32(data[off + 1]) << 8
-                    let b2 = Int32(Int8(bitPattern: data[off + 2])) << 16
-                    sample = Float(b0 | b1 | b2) / 8_388_608.0
-                } else if bytesPerSample == 4 {
-                    let s32 = Int32(bitPattern: readUInt32LE(off))
-                    sample = Float(s32) / 2_147_483_648.0
-                } else {
-                    sample = 0
-                }
-                accum += sample
-            }
-            mono.append(accum / Float(channels))
-        }
-
-        if abs(Double(srcSampleRate - targetSampleRate)) < 0.5 {
-            return mono
-        }
-        return ArtifactProcessor.resampleMonoFloatPCM(
-            samples: mono,
-            sourceSampleRate: Double(srcSampleRate),
-            targetSampleRate: Double(max(1_000, targetSampleRate))
-        )
+        ArtifactProcessor.decodeRIFFChunksMonoPCM(from: data, targetSampleRate: targetSampleRate)
     }
 
     /// Encodes mono `Float32` samples (`[-1, 1]`) into a canonical 44-byte 16-bit PCM RIFF WAV container.

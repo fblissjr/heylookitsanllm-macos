@@ -558,6 +558,181 @@ public enum ArtifactProcessor {
         return (wholeWAV, duration, windows)
     }
 
+    /// Maps a media kind + MIME type to a safe, allowlisted file extension (never caller-controlled paths).
+    public static func fileExtension(forMediaKind kind: ArtifactKind, mimeType: String) -> String {
+        let base = mimeType
+            .split(separator: ";", maxSplits: 1)
+            .first?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() ?? ""
+        switch base {
+        case "image/jpeg", "image/jpg": return "jpg"
+        case "image/png": return "png"
+        case "image/webp": return "webp"
+        case "image/gif": return "gif"
+        case "image/heic": return "heic"
+        case "image/heif": return "heif"
+        case "image/tiff": return "tiff"
+        case "audio/wav", "audio/x-wav", "audio/wave", "audio/vnd.wave": return "wav"
+        case "audio/mpeg", "audio/mp3": return "mp3"
+        case "audio/mp4", "audio/m4a", "audio/x-m4a", "audio/aac": return "m4a"
+        case "audio/flac", "audio/x-flac": return "flac"
+        case "audio/aiff", "audio/x-aiff": return "aiff"
+        case "audio/caf", "audio/x-caf": return "caf"
+        case "audio/ogg", "audio/opus": return "ogg"
+        case "audio/webm": return "webm"
+        case "video/mp4": return "mp4"
+        case "video/quicktime": return "mov"
+        case "video/x-m4v": return "m4v"
+        case "video/webm": return "webm"
+        case "video/x-matroska": return "mkv"
+        default:
+            switch kind {
+            case .image: return "jpg"
+            case .audio: return "wav"
+            case .video: return "mp4"
+            default: return "bin"
+            }
+        }
+    }
+
+    /// Parses standard and streaming (`0xFFFFFFFF` RIFF/data chunk size) RIFF/WAVE containers in RAM
+    /// by walking subchunks (`fmt `, `FLLR`, `JUNK`, `LIST`, `data`), downmixing to mono and resampling.
+    public static func decodeRIFFChunksMonoPCM(
+        from data: Data,
+        targetSampleRate: Int = audioSampleRate
+    ) -> [Float]? {
+        guard data.count >= 12,
+              String(decoding: data.prefix(4), as: UTF8.self) == "RIFF",
+              String(decoding: data.subdata(in: 8..<12), as: UTF8.self) == "WAVE"
+        else { return nil }
+
+        func readUInt16LE(_ offset: Int) -> UInt16 {
+            UInt16(data[offset]) | (UInt16(data[offset + 1]) << 8)
+        }
+        func readUInt32LE(_ offset: Int) -> UInt32 {
+            UInt32(data[offset])
+                | (UInt32(data[offset + 1]) << 8)
+                | (UInt32(data[offset + 2]) << 16)
+                | (UInt32(data[offset + 3]) << 24)
+        }
+
+        var audioFormat: UInt16 = 1
+        var channels: Int = 1
+        var srcSampleRate: Int = audioSampleRate
+        var bitsPerSample: Int = 16
+        var sawFmt = false
+        var dataRange: Range<Int>?
+
+        var cursor = 12
+        while cursor + 8 <= data.count {
+            let chunkID = String(decoding: data.subdata(in: cursor..<(cursor + 4)), as: UTF8.self)
+            let rawChunkU32 = readUInt32LE(cursor + 4)
+            let payloadStart = cursor + 8
+            if chunkID == "data" {
+                let clampedEnd: Int
+                if rawChunkU32 == 0xFFFF_FFFF {
+                    clampedEnd = data.count
+                } else {
+                    clampedEnd = min(data.count, payloadStart + Int(rawChunkU32))
+                }
+                dataRange = payloadStart..<clampedEnd
+                break
+            }
+            if rawChunkU32 == 0xFFFF_FFFF {
+                return nil
+            }
+            let rawChunkSize = Int(rawChunkU32)
+            let clampedEnd = min(data.count, payloadStart + max(0, rawChunkSize))
+
+            if chunkID == "fmt " && clampedEnd - payloadStart >= 16 {
+                audioFormat = readUInt16LE(payloadStart)
+                channels = max(1, Int(readUInt16LE(payloadStart + 2)))
+                srcSampleRate = max(1_000, Int(readUInt32LE(payloadStart + 4)))
+                bitsPerSample = max(8, Int(readUInt16LE(payloadStart + 14)))
+                if audioFormat == 0xFFFE && clampedEnd - payloadStart >= 26 {
+                    audioFormat = readUInt16LE(payloadStart + 24)
+                }
+                sawFmt = true
+            }
+
+            let paddedSize = rawChunkSize + (rawChunkSize & 1)
+            guard paddedSize >= 0, payloadStart + paddedSize > cursor else { break }
+            cursor = payloadStart + paddedSize
+        }
+
+        guard sawFmt, let resolvedRange = dataRange else {
+            return nil
+        }
+
+        let bytesPerSample = max(1, bitsPerSample / 8)
+        let frameStride = bytesPerSample * channels
+        let frameCount = resolvedRange.count / frameStride
+        guard frameCount > 0 else { return [] }
+        guard audioFormat == 1 || audioFormat == 3 else { return nil }
+
+        var mono = [Float]()
+        mono.reserveCapacity(frameCount)
+        for frame in 0..<frameCount {
+            let frameBase = resolvedRange.lowerBound + frame * frameStride
+            var accum: Float = 0
+            for ch in 0..<channels {
+                let off = frameBase + ch * bytesPerSample
+                let sample: Float
+                if audioFormat == 3 && bytesPerSample == 4 {
+                    sample = Float(bitPattern: readUInt32LE(off))
+                } else if bytesPerSample == 1 {
+                    sample = (Float(data[off]) - 128.0) / 128.0
+                } else if bytesPerSample == 2 {
+                    sample = Float(Int16(bitPattern: readUInt16LE(off))) / 32768.0
+                } else if bytesPerSample == 3 {
+                    let b0 = Int32(data[off])
+                    let b1 = Int32(data[off + 1]) << 8
+                    let b2 = Int32(Int8(bitPattern: data[off + 2])) << 16
+                    sample = Float(b0 | b1 | b2) / 8_388_608.0
+                } else if bytesPerSample == 4 {
+                    sample = Float(Int32(bitPattern: readUInt32LE(off))) / 2_147_483_648.0
+                } else {
+                    sample = 0
+                }
+                guard sample.isFinite else { return nil }
+                accum += sample
+            }
+            mono.append(accum / Float(channels))
+        }
+
+        let out: [Float]
+        if abs(Double(srcSampleRate - targetSampleRate)) < 0.5 {
+            out = mono
+        } else {
+            out = resampleMonoFloatPCM(
+                samples: mono,
+                sourceSampleRate: Double(srcSampleRate),
+                targetSampleRate: Double(max(1_000, targetSampleRate))
+            )
+        }
+        return out.allSatisfy(\.isFinite) ? out : nil
+    }
+
+    /// Decodes raw audio bytes into resampled mono `Float32` PCM (`16 kHz` default), parsing RIFF/WAVE
+    /// (including `0xFFFFFFFF` streaming WAVs) directly in RAM before falling back to a MIME-typed temp file.
+    public static func decodeMonoPCM(
+        from data: Data,
+        mimeType: String? = nil,
+        sampleRate: Int = audioSampleRate
+    ) async throws -> [Float] {
+        guard !data.isEmpty else { return [] }
+        if let riff = decodeRIFFChunksMonoPCM(from: data, targetSampleRate: sampleRate), !riff.isEmpty {
+            return riff
+        }
+        let ext = fileExtension(forMediaKind: .audio, mimeType: mimeType ?? "audio/wav")
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("heylook-audio-\(UUID().uuidString).\(ext)")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        try data.write(to: tmp, options: .atomic)
+        return try await decodeMonoPCM(for: tmp, sampleRate: sampleRate)
+    }
+
     public static func decodeMonoPCM(for url: URL, sampleRate: Int = audioSampleRate) async throws -> [Float] {
         let targetRate = Double(max(1000, sampleRate))
 
@@ -582,17 +757,26 @@ public enum ArtifactProcessor {
                         var invCh = 1.0 / Float(channels)
                         vDSP_vsmul(monoSource, 1, &invCh, &monoSource, 1, vDSP_Length(readFrames))
                     }
+                    guard monoSource.allSatisfy(\.isFinite) else { return [] }
 
                     if abs(srcFormat.sampleRate - targetRate) < 0.5 {
                         return monoSource
                     }
-                    return resampleMonoFloatPCM(
+                    let resampled = resampleMonoFloatPCM(
                         samples: monoSource,
                         sourceSampleRate: srcFormat.sampleRate,
                         targetSampleRate: targetRate
                     )
+                    return resampled.allSatisfy(\.isFinite) ? resampled : []
                 }
             }
+        }
+
+        // 1b. Handle streaming RIFF/WAVE files (`0xFFFFFFFF` sizes) or non-standard WAV chunks AVAudioFile declines.
+        if let rawData = try? Data(contentsOf: url, options: .mappedIfSafe),
+           let riffSamples = decodeRIFFChunksMonoPCM(from: rawData, targetSampleRate: sampleRate),
+           !riffSamples.isEmpty {
+            return riffSamples
         }
 
         // 2. Fallback to AVAssetReaderTrackOutput for video containers (.mp4, .mov, .m4v) with audio soundtracks.
@@ -641,7 +825,7 @@ public enum ArtifactProcessor {
                 }
             }
         }
-        return decoded
+        return decoded.allSatisfy(\.isFinite) ? decoded : []
     }
 
     /// Resamples mono Float32 PCM from `sourceSampleRate` to `targetSampleRate` via `AVAudioConverter`

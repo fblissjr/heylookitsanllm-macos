@@ -534,7 +534,7 @@ struct EmbeddingsAndSpecializationTests {
         #expect(ggufFit.decision == .thin) // < 24.0 GB thinHeadroomGB
     }
 
-    @Test("ModelComputeOptions calculates ANE vs GPU memory splits and ANECoreMLRuntime computes 98x128 audio log-mel spectrograms")
+    @Test("ModelComputeOptions calculates ANE vs GPU memory splits and ANECoreMLRuntime computes 99x128 audio log-mel spectrograms")
     func testModelComputeOptionsAndAudioLogMelSpectrogram() {
         var opts = ModelComputeOptions.hybridANETowers
         let splitHybrid = opts.memorySplitMB
@@ -549,8 +549,8 @@ struct EmbeddingsAndSpecializationTests {
         let samples = (0..<16_000).map { i in sin(Float(i) * 2 * .pi * 440.0 / 16_000.0) }
         let mel = ANECoreMLRuntime.computeAudioLogMel(pcmSamples: samples)
         #expect(mel != nil)
-        #expect(mel?.frameCount == 98)
-        #expect(mel?.features.count == 98 * 128)
+        #expect(mel?.frameCount == 99)
+        #expect(mel?.features.count == 99 * 128)
     }
 
     @Test("CoreAIBundleManifest and EngineDescription recognize CoreML ANE cohere_asr_v2 speech bundles and normalize language codes")
@@ -694,5 +694,124 @@ struct EmbeddingsAndSpecializationTests {
         let engineMultiFn = HybridLocalEmbeddingEngine(checkpointURL: bundleDir, computeOptions: .allNeuralEngine)
         #expect(engineMultiFn.aneTextSequenceBuckets == [128, 256, 512, 1024, 2048])
         #expect(engineMultiFn.effectiveMaxInputTokens == 2048)
+    }
+
+    @Test("ANECoreMLRuntime.computeAudioLogMel matches Gemma4AudioFeatureExtractor (< 1e-4), pads 640-sample SSCP tails, decodes streaming WAVs, and rejects NaN/Inf vectors")
+    func testAudioLogMelParitySSCPStreamingWAVAndNaNGuards() async throws {
+        // 1. Deterministic 1.0s (16,000-sample) multi-tone waveform pinned against Python Gemma4AudioFeatureExtractor
+        var wav1s = [Float](repeating: 0, count: 16_000)
+        for i in 0..<16_000 {
+            let t = Double(i) / 16_000.0
+            wav1s[i] = Float(
+                0.5 * sin(2.0 * Double.pi * 440.0 * t)
+                + 0.3 * cos(2.0 * Double.pi * 1760.0 * t)
+                + 0.1 * sin(2.0 * Double.pi * 5500.0 * t)
+            )
+        }
+        let mel1s = try #require(ANECoreMLRuntime.computeAudioLogMel(pcmSamples: wav1s, padToSSCPStride: false))
+        #expect(mel1s.frameCount == 99)
+        #expect(mel1s.features.count == 99 * 128)
+        #expect(ANECoreMLRuntime.audioMelFrameCount(forSampleCount: 16_000) == 99)
+        #expect(ANECoreMLRuntime.audioTokenCount(forMelFrameCount: 99) == 25)
+        #expect(ANECoreMLRuntime.audioMelFrameCount(forSampleCount: 480_000) == 2999)
+        #expect(ANECoreMLRuntime.audioTokenCount(forMelFrameCount: 2999) == 750)
+
+        let minVal = try #require(mel1s.features.min())
+        let maxVal = try #require(mel1s.features.max())
+        let meanVal = mel1s.features.reduce(0.0) { $0 + Double($1) } / Double(mel1s.features.count)
+        #expect(abs(minVal - (-6.907755)) < 1e-4)
+        #expect(abs(maxVal - 3.527382) < 1e-4)
+        #expect(abs(meanVal - (-3.721760)) < 1e-4)
+
+        let expectedFrame0: [Float] = [-6.907755, 0.867116, -0.317833, 0.677782, 0.169979, 0.599981]
+        for (j, exp) in expectedFrame0.enumerated() {
+            #expect(abs(mel1s.features[j] - exp) < 1e-4)
+        }
+        let expectedFrame50: [Float] = [-1.348319, -2.074280, -1.796189, -2.098703, -4.094163, -2.768207]
+        for (j, exp) in expectedFrame50.enumerated() {
+            #expect(abs(mel1s.features[50 * 128 + 30 + j] - exp) < 1e-4)
+        }
+        let expectedFrame98Tail: [Float] = [-6.666740, -6.710875, -6.744290, -6.771881, -6.781474, -6.789798]
+        for (j, exp) in expectedFrame98Tail.enumerated() {
+            #expect(abs(mel1s.features[98 * 128 + 122 + j] - exp) < 1e-4)
+        }
+
+        // 2. Ragged 5,000-sample clip -> 640-sample SSCP tail pad to 5,120 samples, matching padded Gemma4AudioFeatureExtractor
+        var wav5k = [Float](repeating: 0, count: 5_000)
+        for i in 0..<5_000 {
+            let t = Double(i) / 16_000.0
+            wav5k[i] = Float(0.4 * sin(2.0 * Double.pi * 880.0 * t))
+        }
+        let padded5k = try #require(ANECoreMLRuntime.padPCMForSSCP(wav5k))
+        #expect(padded5k.count == 5_120)
+        let mel5k = try #require(ANECoreMLRuntime.computeAudioLogMel(pcmSamples: wav5k, padToSSCPStride: true))
+        #expect(mel5k.frameCount == 31)
+        #expect(ANECoreMLRuntime.audioMelFrameCount(forSampleCount: 5_000, padToSSCPStride: true) == 31)
+        #expect(ANECoreMLRuntime.audioTokenCount(forMelFrameCount: 31) == 8)
+        let expected5kFrame0: [Float] = [-6.907755, -0.126624, -1.309950, -0.326737]
+        for (j, exp) in expected5kFrame0.enumerated() {
+            #expect(abs(mel5k.features[j] - exp) < 1e-4)
+        }
+        let expected5kFrame30: [Float] = [-5.611062, -5.483782, -4.869188, -4.981675]
+        for (j, exp) in expected5kFrame30.enumerated() {
+            #expect(abs(mel5k.features[30 * 128 + 20 + j] - exp) < 1e-4)
+        }
+
+        // Non-finite PCM rejected cleanly
+        #expect(ANECoreMLRuntime.padPCMForSSCP([0.1, .nan, 0.2]) == nil)
+        #expect(ANECoreMLRuntime.computeAudioLogMel(pcmSamples: [Float](repeating: .infinity, count: 640)) == nil)
+
+        // 3. Streaming WAV (0xFFFFFFFF RIFF + data sizes) decoded in-RAM + MIME extension mapping
+        var streamingWAV = Data()
+        streamingWAV.append(contentsOf: "RIFF".utf8)
+        var maxU32 = UInt32(0xFFFF_FFFF).littleEndian
+        withUnsafeBytes(of: &maxU32) { streamingWAV.append(contentsOf: $0) }
+        streamingWAV.append(contentsOf: "WAVEfmt ".utf8)
+        var fmtLen = UInt32(16).littleEndian
+        withUnsafeBytes(of: &fmtLen) { streamingWAV.append(contentsOf: $0) }
+        var fmtTag = UInt16(1).littleEndian
+        var ch = UInt16(1).littleEndian
+        var sr = UInt32(16_000).littleEndian
+        var byteRate = UInt32(32_000).littleEndian
+        var blockAlign = UInt16(2).littleEndian
+        var bps = UInt16(16).littleEndian
+        withUnsafeBytes(of: &fmtTag) { streamingWAV.append(contentsOf: $0) }
+        withUnsafeBytes(of: &ch) { streamingWAV.append(contentsOf: $0) }
+        withUnsafeBytes(of: &sr) { streamingWAV.append(contentsOf: $0) }
+        withUnsafeBytes(of: &byteRate) { streamingWAV.append(contentsOf: $0) }
+        withUnsafeBytes(of: &blockAlign) { streamingWAV.append(contentsOf: $0) }
+        withUnsafeBytes(of: &bps) { streamingWAV.append(contentsOf: $0) }
+        streamingWAV.append(contentsOf: "data".utf8)
+        withUnsafeBytes(of: &maxU32) { streamingWAV.append(contentsOf: $0) }
+        for i in 0..<640 {
+            var s = Int16(Int32(sin(Float(i) * 0.1) * 16_000.0)).littleEndian
+            withUnsafeBytes(of: &s) { streamingWAV.append(contentsOf: $0) }
+        }
+        let decodedStreaming = try await ArtifactProcessor.decodeMonoPCM(from: streamingWAV, mimeType: "audio/wav")
+        #expect(decodedStreaming.count == 640)
+        let streamingAllFinite = decodedStreaming.allSatisfy(\.isFinite)
+        #expect(streamingAllFinite)
+        let tailAllZero = padded5k.suffix(120).allSatisfy { $0 == 0 }
+        #expect(tailAllZero)
+        #expect(ArtifactProcessor.fileExtension(forMediaKind: .audio, mimeType: "audio/mpeg") == "mp3")
+        #expect(ArtifactProcessor.fileExtension(forMediaKind: .audio, mimeType: "audio/mp4; codecs=mp4a") == "m4a")
+        #expect(ArtifactProcessor.fileExtension(forMediaKind: .audio, mimeType: "audio/flac") == "flac")
+
+        // 4. Matryoshka.validatedProject rejects NaN, Inf, empty, and all-zero vectors
+        #expect(throws: EmbeddingEngineError.self) {
+            _ = try Matryoshka.validatedProject([], dimensions: 128)
+        }
+        #expect(throws: EmbeddingEngineError.self) {
+            _ = try Matryoshka.validatedProject([1.0, .nan, 0.5, 0.2], dimensions: 4)
+        }
+        #expect(throws: EmbeddingEngineError.self) {
+            _ = try Matryoshka.validatedProject([1.0, .infinity, 0.5, 0.2], dimensions: 4)
+        }
+        #expect(throws: EmbeddingEngineError.self) {
+            _ = try Matryoshka.validatedProject([0.0, 0.0, 0.0, 0.0], dimensions: 4)
+        }
+        let unit = try Matryoshka.validatedProject([3.0, 4.0, 0.0, 0.0], dimensions: 2)
+        #expect(abs(unit[0] - 0.6) < 1e-5)
+        #expect(abs(unit[1] - 0.8) < 1e-5)
     }
 }

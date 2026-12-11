@@ -470,6 +470,42 @@ public enum Matryoshka {
         return slice
     }
 
+    /// Strict Matryoshka projection that rejects empty, non-finite (`NaN`/`Inf`), or zero-norm vectors.
+    public static func validatedProject(_ vector: [Float], dimensions: Int) throws -> [Float] {
+        guard !vector.isEmpty else {
+            throw EmbeddingEngineError.invalidResponse(
+                status: 500,
+                detail: "Embedding model produced an empty vector."
+            )
+        }
+        let d = min(max(1, dimensions), vector.count)
+        var slice = Array(vector.prefix(d))
+        guard slice.allSatisfy(\.isFinite) else {
+            throw EmbeddingEngineError.invalidResponse(
+                status: 500,
+                detail: "Embedding model produced a non-finite (NaN/Inf) vector."
+            )
+        }
+        var sumSq: Float = 0
+        vDSP_svesq(slice, 1, &sumSq, vDSP_Length(d))
+        let norm = sqrt(sumSq)
+        guard norm > 0, norm.isFinite else {
+            throw EmbeddingEngineError.invalidResponse(
+                status: 500,
+                detail: "Embedding model produced a zero or non-finite-norm vector."
+            )
+        }
+        var scale = 1.0 / norm
+        vDSP_vsmul(slice, 1, &scale, &slice, 1, vDSP_Length(d))
+        guard slice.allSatisfy(\.isFinite) else {
+            throw EmbeddingEngineError.invalidResponse(
+                status: 500,
+                detail: "Embedding model produced a non-finite normalized vector."
+            )
+        }
+        return slice
+    }
+
     public static func cosine(_ a: [Float], _ b: [Float], dimensions: Int? = nil) -> Float {
         let d = min(a.count, b.count, dimensions ?? Int.max)
         guard d > 0 else { return 0 }

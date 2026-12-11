@@ -533,6 +533,10 @@ public actor ANECoreMLRuntime {
     public static let supportedTextSequenceBuckets: [Int] = [64, 320, 512, 768, 1024]
     public static let audioMelFrames: Int = 2999
     public static let audioMelBins: Int = 128
+    public static let audioFrameLength: Int = 320        // 20 ms at 16 kHz (Gemma4AudioFeatureExtractor)
+    public static let audioHopLength: Int = 160          // 10 ms at 16 kHz
+    public static let audioMaxSamples: Int = 480_000     // 30 s at 16 kHz
+    public static let audioSSCPStrideSamples: Int = 640  // 40 ms (160 hop * 4x SSCP conv stride)
     public static let hiddenSize: Int = 512
     public static let embeddingScale: Float = 22.625 // Float(sqrt(512.0)) rounded to BF16
 
@@ -650,6 +654,12 @@ public actor ANECoreMLRuntime {
             return nil
         }
         let floats = Self.extractFloatArray(from: outArray)
+        guard !floats.isEmpty, floats.allSatisfy(\.isFinite) else {
+            throw EmbeddingEngineError.invalidResponse(
+                status: 500,
+                detail: "CoreML ANE vision tower produced non-finite soft tokens."
+            )
+        }
         let tokenCount = floats.count / Self.hiddenSize
         return (floats, tokenCount)
     }
@@ -737,72 +747,142 @@ public actor ANECoreMLRuntime {
         return (chw, targetH, targetW)
     }
 
-    /// Computes `[frameCount, 128]` 16 kHz HTK log-mel spectrogram features matching `Gemma4AudioProcessor`
-    /// (`frameLength = 400`, `hopLength = 160`, `fftLength = 512`, `125..7600 Hz`, `preemphasis = 0.97`,
-    /// periodic Hann window, `log(mel + 1e-6)`), capped at `30s` (`480,000` samples -> `2,999` frames).
-    public static func computeAudioLogMel(
-        pcmSamples: [Float]
-    ) -> (features: [Float], frameCount: Int)? {
-        let maxSamples = 480_000 // 30s at 16 kHz
-        let frameLength = 400
-        let hopLength = 160
-        let fftLength = 512
-        let specBins = fftLength / 2 + 1 // 257
-        let melBins = Self.audioMelBins  // 128
+    /// Zero-pads 16 kHz mono PCM tail to a multiple of `audioSSCPStrideSamples` (`640` samples = `40 ms`),
+    /// capped at `audioMaxSamples` (`30 s`). Returns `nil` when input is empty or contains non-finite samples.
+    public static func padPCMForSSCP(_ pcmSamples: [Float]) -> [Float]? {
+        guard !pcmSamples.isEmpty, pcmSamples.allSatisfy(\.isFinite) else { return nil }
+        let count = min(pcmSamples.count, audioMaxSamples)
+        guard count > 0 else { return nil }
+        let rem = count % audioSSCPStrideSamples
+        if rem == 0 {
+            return count == pcmSamples.count ? pcmSamples : Array(pcmSamples.prefix(count))
+        }
+        let padCount = audioSSCPStrideSamples - rem
+        let paddedCount = min(audioMaxSamples, count + padCount)
+        var out = [Float](repeating: 0, count: paddedCount)
+        pcmSamples.withUnsafeBufferPointer { src in
+            guard let base = src.baseAddress else { return }
+            out.withUnsafeMutableBufferPointer { dst in
+                dst.baseAddress?.update(from: base, count: count)
+            }
+        }
+        return out
+    }
 
-        let count = min(pcmSamples.count, maxSamples)
-        guard count >= frameLength else { return nil }
-        let frameCount = min(Self.audioMelFrames, 1 + (count - frameLength) / hopLength)
+    /// Exact mel frame count matching `Gemma4AudioFeatureExtractor` (semicausal left pad `frameLength / 2 = 160`,
+    /// unfold width `frameLength + 1 = 321`, hop `160`), capped at `audioMelFrames` (`2999`).
+    public static func audioMelFrameCount(forSampleCount sampleCount: Int, padToSSCPStride: Bool = false) -> Int {
+        guard sampleCount > 0 else { return 0 }
+        var count = min(sampleCount, audioMaxSamples)
+        if padToSSCPStride {
+            let rem = count % audioSSCPStrideSamples
+            if rem != 0 {
+                count = min(audioMaxSamples, count + (audioSSCPStrideSamples - rem))
+            }
+        }
+        let padLeft = audioFrameLength / 2
+        let paddedLen = count + padLeft
+        let unfoldSize = audioFrameLength + 1
+        guard paddedLen >= unfoldSize else { return 0 }
+        return min(audioMelFrames, 1 + (paddedLen - unfoldSize) / audioHopLength)
+    }
+
+    /// Exact subsampled audio soft-token count after the 2x stride-2 SSCP convolutions (`<= 750`).
+    public static func audioTokenCount(forMelFrameCount frameCount: Int) -> Int {
+        guard frameCount > 0 else { return 0 }
+        let copyFrames = min(frameCount, audioMelFrames)
+        let afterConv0 = (copyFrames + 1) / 2
+        return min(750, max(1, (afterConv0 + 1) / 2))
+    }
+
+    /// Computes `[frameCount, 128]` 16 kHz HTK log-mel spectrogram features matching `Gemma4AudioFeatureExtractor`
+    /// (`frame_length = 320`, `hop_length = 160`, `fft_length = 512`, `160`-sample semicausal left pad,
+    /// `frame_length + 1` unfold count, `preemphasis = 0.0`, periodic Hann window, magnitude `|STFT|`,
+    /// `0..8000 Hz` HTK triangular mel filterbank, `log(mel + 1e-3)`), capped at `30 s` (`480,000` samples -> `2,999` frames).
+    public static func computeAudioLogMel(
+        pcmSamples: [Float],
+        padToSSCPStride: Bool = false
+    ) -> (features: [Float], frameCount: Int)? {
+        guard !pcmSamples.isEmpty, pcmSamples.allSatisfy(\.isFinite) else { return nil }
+
+        let waveform: [Float]
+        if padToSSCPStride {
+            guard let padded = padPCMForSSCP(pcmSamples) else { return nil }
+            waveform = padded
+        } else {
+            let count = min(pcmSamples.count, audioMaxSamples)
+            waveform = count == pcmSamples.count ? pcmSamples : Array(pcmSamples.prefix(count))
+        }
+
+        let frameLength = audioFrameLength   // 320
+        let hopLength = audioHopLength       // 160
+        let fftLength = 512
+        let specBins = fftLength / 2 + 1     // 257
+        let melBins = Self.audioMelBins      // 128
+        let padLeft = frameLength / 2        // 160 (semicausal time padding)
+        let unfoldSize = frameLength + 1     // 321 (matches upstream _unfold(..., size=frame_length+1))
+
+        let paddedLen = padLeft + waveform.count
+        guard paddedLen >= unfoldSize else { return nil }
+        let frameCount = min(Self.audioMelFrames, 1 + (paddedLen - unfoldSize) / hopLength)
         guard frameCount > 0 else { return nil }
 
-        // Periodic Hann window of length 400
-        var window = [Float](repeating: 0, count: frameLength)
-        let twoPiOverN = 2.0 * Float.pi / Float(frameLength)
-        for i in 0..<frameLength {
-            window[i] = 0.5 - 0.5 * cos(twoPiOverN * Float(i))
+        var paddedWaveform = [Float](repeating: 0, count: paddedLen)
+        waveform.withUnsafeBufferPointer { src in
+            guard let base = src.baseAddress else { return }
+            paddedWaveform.withUnsafeMutableBufferPointer { dst in
+                dst.baseAddress?.advanced(by: padLeft).update(from: base, count: waveform.count)
+            }
         }
 
-        // HTK mel filterbank [specBins=257, melBins=128] over 125..7600 Hz
-        func hzToMel(_ f: Float) -> Float { 2595.0 * log10(1.0 + f / 700.0) }
-        func melToHz(_ m: Float) -> Float { 700.0 * (pow(10.0, m / 2595.0) - 1.0) }
-        let melMin = hzToMel(125.0)
-        let melMax = hzToMel(7600.0)
-        let edges = (0...(melBins + 1)).map { i -> Float in
-            melToHz(melMin + (melMax - melMin) * Float(i) / Float(melBins + 1))
+        // Periodic Hann window of length 320: w[n] = 0.5 - 0.5 * cos(2*pi*n / frameLength)
+        var window = [Float](repeating: 0, count: frameLength)
+        let twoPiOverN = 2.0 * Double.pi / Double(frameLength)
+        for i in 0..<frameLength {
+            window[i] = Float(0.5 - 0.5 * cos(twoPiOverN * Double(i)))
         }
-        let binFreqs = (0..<specBins).map { k in Float(k) * 16_000.0 / Float(fftLength) }
+
+        // HTK mel filterbank [specBins=257, melBins=128] over 0..8000 Hz (norm=None, mel_scale="htk")
+        func hzToMel(_ f: Double) -> Double { 2595.0 * log10(1.0 + f / 700.0) }
+        func melToHz(_ m: Double) -> Double { 700.0 * (pow(10.0, m / 2595.0) - 1.0) }
+        let melMin = hzToMel(0.0)
+        let melMax = hzToMel(8000.0)
+        let edges = (0...(melBins + 1)).map { i -> Double in
+            melToHz(melMin + (melMax - melMin) * Double(i) / Double(melBins + 1))
+        }
+        let binFreqs = (0..<specBins).map { k in Double(k) * 16_000.0 / Double(fftLength) }
 
         var filters = [Float](repeating: 0, count: specBins * melBins)
         for m in 0..<melBins {
             let fLeft = edges[m]
             let fCenter = edges[m + 1]
             let fRight = edges[m + 2]
+            let risingDenom = max(fCenter - fLeft, 1e-10)
+            let fallingDenom = max(fRight - fCenter, 1e-10)
             for k in 0..<specBins {
                 let f = binFreqs[k]
-                if f >= fLeft && f <= fCenter && fCenter > fLeft {
-                    filters[k * melBins + m] = (f - fLeft) / (fCenter - fLeft)
-                } else if f > fCenter && f <= fRight && fRight > fCenter {
-                    filters[k * melBins + m] = (fRight - f) / (fRight - fCenter)
-                }
+                let rising = (f - fLeft) / risingDenom
+                let falling = (fRight - f) / fallingDenom
+                let weight = max(0.0, min(rising, falling))
+                filters[k * melBins + m] = Float(weight)
             }
         }
 
-        guard let fftSetup = vDSP_create_fftsetup(vDSP_Length(9), FFTRadix(kFFTRadix2)) else {
+        guard let fftSetup = vDSP_create_fftsetupD(vDSP_Length(9), FFTRadix(kFFTRadix2)) else {
             return nil
         }
-        defer { vDSP_destroy_fftsetup(fftSetup) }
+        defer { vDSP_destroy_fftsetupD(fftSetup) }
 
-        var powerSpec = [Float](repeating: 0, count: frameCount * specBins)
-        var realPart = [Float](repeating: 0, count: fftLength / 2)
-        var imagPart = [Float](repeating: 0, count: fftLength / 2)
-        var paddedFrame = [Float](repeating: 0, count: fftLength)
+        var magnitudeSpec = [Float](repeating: 0, count: frameCount * specBins)
+        var realPart = [Double](repeating: 0, count: fftLength / 2)
+        var imagPart = [Double](repeating: 0, count: fftLength / 2)
+        var paddedFrame = [Double](repeating: 0, count: fftLength)
 
         for frameIdx in 0..<frameCount {
             let start = frameIdx * hopLength
+            // preemphasis == 0.0 -> slice frames_to_process[..., :-1] (length = frameLength)
             for i in 0..<frameLength {
-                let cur = pcmSamples[start + i]
-                let prev = (i == 0) ? cur : pcmSamples[start + i - 1]
-                paddedFrame[i] = (cur - 0.97 * prev) * window[i]
+                paddedFrame[i] = Double(paddedWaveform[start + i] * window[i])
             }
             for i in frameLength..<fftLength {
                 paddedFrame[i] = 0
@@ -810,18 +890,19 @@ public actor ANECoreMLRuntime {
 
             realPart.withUnsafeMutableBufferPointer { rBuf in
                 imagPart.withUnsafeMutableBufferPointer { iBuf in
-                    var split = DSPSplitComplex(realp: rBuf.baseAddress!, imagp: iBuf.baseAddress!)
+                    var split = DSPDoubleSplitComplex(realp: rBuf.baseAddress!, imagp: iBuf.baseAddress!)
                     paddedFrame.withUnsafeBufferPointer { fBuf in
-                        fBuf.baseAddress!.withMemoryRebound(to: DSPComplex.self, capacity: fftLength / 2) { cPtr in
-                            vDSP_ctoz(cPtr, 2, &split, 1, vDSP_Length(fftLength / 2))
+                        fBuf.baseAddress!.withMemoryRebound(to: DSPDoubleComplex.self, capacity: fftLength / 2) { cPtr in
+                            vDSP_ctozD(cPtr, 2, &split, 1, vDSP_Length(fftLength / 2))
                         }
                     }
-                    vDSP_fft_zrip(fftSetup, &split, 1, vDSP_Length(9), FFTDirection(kFFTDirection_Forward))
+                    vDSP_fft_zripD(fftSetup, &split, 1, vDSP_Length(9), FFTDirection(kFFTDirection_Forward))
+                    // vDSP_fft_zripD returns 2 * rfft(x), so magnitude |rfft(x)| scales by 0.5.
                     let rowBase = frameIdx * specBins
-                    powerSpec[rowBase + 0] = (rBuf[0] * rBuf[0]) * 0.25
-                    powerSpec[rowBase + fftLength / 2] = (iBuf[0] * iBuf[0]) * 0.25
+                    magnitudeSpec[rowBase + 0] = Float(abs(rBuf[0]) * 0.5)
+                    magnitudeSpec[rowBase + fftLength / 2] = Float(abs(iBuf[0]) * 0.5)
                     for k in 1..<(fftLength / 2) {
-                        powerSpec[rowBase + k] = (rBuf[k] * rBuf[k] + iBuf[k] * iBuf[k]) * 0.25
+                        magnitudeSpec[rowBase + k] = Float(hypot(rBuf[k], iBuf[k]) * 0.5)
                     }
                 }
             }
@@ -829,15 +910,16 @@ public actor ANECoreMLRuntime {
 
         var melOut = [Float](repeating: 0, count: frameCount * melBins)
         vDSP_mmul(
-            powerSpec, 1,
+            magnitudeSpec, 1,
             filters, 1,
             &melOut, 1,
             vDSP_Length(frameCount),
             vDSP_Length(melBins),
             vDSP_Length(specBins)
         )
+        let melFloor: Double = 1e-3
         for i in 0..<melOut.count {
-            melOut[i] = log(max(0, melOut[i]) + 1e-6)
+            melOut[i] = Float(log(max(0.0, Double(melOut[i])) + melFloor))
         }
         return (melOut, frameCount)
     }
@@ -846,9 +928,10 @@ public actor ANECoreMLRuntime {
     public static func computeAudioLogMel(
         samples: [Float],
         sampleRate: Int = 16_000,
-        nMels: Int = 128
+        nMels: Int = 128,
+        padToSSCPStride: Bool = false
     ) -> [[Float]] {
-        guard let res = computeAudioLogMel(pcmSamples: samples) else { return [] }
+        guard let res = computeAudioLogMel(pcmSamples: samples, padToSSCPStride: padToSSCPStride) else { return [] }
         return (0..<res.frameCount).map { row in
             let offset = row * Self.audioMelBins
             return Array(res.features[offset..<(offset + Self.audioMelBins)])
@@ -884,9 +967,14 @@ public actor ANECoreMLRuntime {
             return nil
         }
         let allFloats = Self.extractFloatArray(from: outArray)
-        let afterConv0 = (copyFrames + 1) / 2
-        let validTokens = min(750, max(1, (afterConv0 + 1) / 2))
+        let validTokens = Self.audioTokenCount(forMelFrameCount: copyFrames)
         let sliced = Array(allFloats.prefix(validTokens * Self.hiddenSize))
+        guard !sliced.isEmpty, sliced.allSatisfy(\.isFinite) else {
+            throw EmbeddingEngineError.invalidResponse(
+                status: 500,
+                detail: "CoreML ANE audio tower produced non-finite soft tokens."
+            )
+        }
         return (sliced, validTokens)
     }
 
@@ -1004,7 +1092,7 @@ public actor ANECoreMLRuntime {
             return nil
         }
         let rawVec = Self.extractFloatArray(from: outArray)
-        return Matryoshka.project(rawVec, dimensions: dimensions)
+        return try Matryoshka.validatedProject(rawVec, dimensions: dimensions)
     }
 
     nonisolated private static func runSyncPrediction(

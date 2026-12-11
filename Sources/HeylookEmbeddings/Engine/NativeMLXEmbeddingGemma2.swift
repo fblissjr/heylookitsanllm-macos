@@ -714,7 +714,7 @@ public actor HybridLocalEmbeddingEngine: EmbeddingEngine {
             }
 
             for part in item.parts {
-                if case let .media(kind, _, data, url, windowSampling) = part {
+                if case let .media(kind, mimeType, data, url, windowSampling) = part {
                     if kind == .audio {
                         hasCompanionAudio = true
                     }
@@ -722,8 +722,9 @@ public actor HybridLocalEmbeddingEngine: EmbeddingEngine {
                         if let url {
                             windowedVideoURL = url
                         } else if let data {
+                            let ext = ArtifactProcessor.fileExtension(forMediaKind: kind, mimeType: mimeType)
                             let tmp = FileManager.default.temporaryDirectory
-                                .appendingPathComponent("heylook-emb-vid-\(UUID().uuidString).mp4")
+                                .appendingPathComponent("heylook-emb-vid-\(UUID().uuidString).\(ext)")
                             try data.write(to: tmp)
                             tempVideoURL = tmp
                             windowedVideoURL = tmp
@@ -865,7 +866,7 @@ public actor HybridLocalEmbeddingEngine: EmbeddingEngine {
             let endIdx = min(pcmSamples.count, Int((endSec * sr).rounded()))
             if endIdx > startIdx {
                 let slice = Array(pcmSamples[startIdx..<endIdx])
-                if let mel = ANECoreMLRuntime.computeAudioLogMel(pcmSamples: slice),
+                if let mel = ANECoreMLRuntime.computeAudioLogMel(pcmSamples: slice, padToSSCPStride: true),
                    let encAudio = try await aneRuntime.encodeAudio(
                        melFeatures: mel.features,
                        frameCount: mel.frameCount,
@@ -954,18 +955,36 @@ public actor HybridLocalEmbeddingEngine: EmbeddingEngine {
                     tokenIDs.append(contentsOf: encodedPieces)
                 }
 
-            case let .media(kind, _, data, url, _):
+            case let .media(kind, mimeType, data, url, _):
+                if kind == .audio {
+                    let pcm: [Float]
+                    if let url {
+                        pcm = (try? await ArtifactProcessor.decodeMonoPCM(for: url)) ?? []
+                    } else if let data {
+                        pcm = (try? await ArtifactProcessor.decodeMonoPCM(from: data, mimeType: mimeType)) ?? []
+                    } else {
+                        continue
+                    }
+                    guard !pcm.isEmpty,
+                          let mel = ANECoreMLRuntime.computeAudioLogMel(pcmSamples: pcm, padToSSCPStride: true),
+                          let enc = try await aneRuntime.encodeAudio(
+                              melFeatures: mel.features,
+                              frameCount: mel.frameCount,
+                              unit: audioUnit
+                          )
+                    else { return nil }
+                    tokenIDs.append(descriptor.boaTokenID)
+                    tokenIDs.append(contentsOf: repeatElement(descriptor.audioTokenID, count: enc.tokenCount))
+                    tokenIDs.append(descriptor.eoaTokenID)
+                    softTokens.append(contentsOf: enc.softTokens)
+                    continue
+                }
+
                 let mediaURL: URL
                 if let url {
                     mediaURL = url
                 } else if let data {
-                    let ext: String
-                    switch kind {
-                    case .image: ext = "jpg"
-                    case .audio: ext = "wav"
-                    case .video: ext = "mp4"
-                    default: ext = "bin"
-                    }
+                    let ext = ArtifactProcessor.fileExtension(forMediaKind: kind, mimeType: mimeType)
                     let tmp = FileManager.default.temporaryDirectory
                         .appendingPathComponent("heylook-ane-\(UUID().uuidString).\(ext)")
                     try data.write(to: tmp)
@@ -987,20 +1006,6 @@ public actor HybridLocalEmbeddingEngine: EmbeddingEngine {
                     tokenIDs.append(descriptor.boiTokenID)
                     tokenIDs.append(contentsOf: repeatElement(descriptor.imageTokenID, count: enc.tokenCount))
                     tokenIDs.append(descriptor.eoiTokenID)
-                    softTokens.append(contentsOf: enc.softTokens)
-                } else if kind == .audio {
-                    guard let pcm = try? await ArtifactProcessor.decodeMonoPCM(for: mediaURL),
-                          !pcm.isEmpty,
-                          let mel = ANECoreMLRuntime.computeAudioLogMel(pcmSamples: pcm),
-                          let enc = try await aneRuntime.encodeAudio(
-                              melFeatures: mel.features,
-                              frameCount: mel.frameCount,
-                              unit: audioUnit
-                          )
-                    else { return nil }
-                    tokenIDs.append(descriptor.boaTokenID)
-                    tokenIDs.append(contentsOf: repeatElement(descriptor.audioTokenID, count: enc.tokenCount))
-                    tokenIDs.append(descriptor.eoaTokenID)
                     softTokens.append(contentsOf: enc.softTokens)
                 } else if kind == .video {
                     guard let metadata = try await ArtifactProcessor.inspectVideoMetadata(for: mediaURL) else {
@@ -1376,7 +1381,7 @@ public actor MLXSwiftLMEmbeddingGemma2Engine: EmbeddingEngine {
                 case .text(let s):
                     resolvedParts.append(.text(s))
                     combinedText += s
-                case let .media(kind, _, data, url, windowSampling):
+                case let .media(kind, mimeType, data, url, windowSampling):
                     guard descriptor.supportedModalities.contains(kind.rawValue) else {
                         throw EmbeddingValidationError.unsupportedModality(
                             itemIndex: idx,
@@ -1389,8 +1394,9 @@ public actor MLXSwiftLMEmbeddingGemma2Engine: EmbeddingEngine {
                     if let url {
                         resolvedURL = url
                     } else if let data {
+                        let ext = ArtifactProcessor.fileExtension(forMediaKind: kind, mimeType: mimeType)
                         let tempURL = FileManager.default.temporaryDirectory
-                            .appendingPathComponent("heylook-\(UUID().uuidString).\(Self.ext(for: kind))")
+                            .appendingPathComponent("heylook-\(UUID().uuidString).\(ext)")
                         try data.write(to: tempURL)
                         tempURLs.append(tempURL)
                         resolvedURL = tempURL
@@ -1843,7 +1849,7 @@ public actor MLXSwiftLMEmbeddingGemma2Engine: EmbeddingEngine {
             case .audio(let audioURL):
                 flushText()
                 let pcm = try await ArtifactProcessor.decodeMonoPCM(for: audioURL)
-                if let mel = ANECoreMLRuntime.computeAudioLogMel(pcmSamples: pcm) {
+                if let mel = ANECoreMLRuntime.computeAudioLogMel(pcmSamples: pcm, padToSSCPStride: true) {
                     let softArray: MLXArray
                     let tokenCount: Int
                     if wantsANEAudio,
@@ -1977,7 +1983,7 @@ public actor MLXSwiftLMEmbeddingGemma2Engine: EmbeddingEngine {
 
             case .audio(let audioURL):
                 let pcm = try await ArtifactProcessor.decodeMonoPCM(for: audioURL)
-                guard let mel = ANECoreMLRuntime.computeAudioLogMel(pcmSamples: pcm),
+                guard let mel = ANECoreMLRuntime.computeAudioLogMel(pcmSamples: pcm, padToSSCPStride: true),
                       let encoded = try await aneRuntime.encodeAudio(
                           melFeatures: mel.features,
                           frameCount: mel.frameCount,
@@ -2136,10 +2142,11 @@ public actor MLXSwiftLMEmbeddingGemma2Engine: EmbeddingEngine {
                         let sr = Double(ArtifactProcessor.audioSampleRate)
                         let sIdx = max(0, Int((lo * sr).rounded()))
                         let eIdx = min(pcmSamples.count, Int((min(hi, lo + ArtifactProcessor.audioWindowSeconds) * sr).rounded()))
-                        if eIdx - sIdx >= 400 {
-                            let rawMelFrames = min(ANECoreMLRuntime.audioMelFrames, 1 + ((eIdx - sIdx) - 400) / 160)
-                            audioMelFrames = min(750, max(1, (((rawMelFrames + 1) / 2) + 1) / 2))
-                        }
+                        let rawMelFrames = ANECoreMLRuntime.audioMelFrameCount(
+                            forSampleCount: max(0, eIdx - sIdx),
+                            padToSSCPStride: true
+                        )
+                        audioMelFrames = ANECoreMLRuntime.audioTokenCount(forMelFrameCount: rawMelFrames)
                     }
                 }
                 vec = try await embedder.embed(
@@ -2276,7 +2283,7 @@ public actor MLXSwiftLMEmbeddingGemma2Engine: EmbeddingEngine {
             let endIdx = min(pcmSamples.count, Int((endSec * sr).rounded()))
             if endIdx > startIdx {
                 let slice = Array(pcmSamples[startIdx..<endIdx])
-                if let mel = ANECoreMLRuntime.computeAudioLogMel(pcmSamples: slice) {
+                if let mel = ANECoreMLRuntime.computeAudioLogMel(pcmSamples: slice, padToSSCPStride: true) {
                     let softArray: MLXArray
                     let tokenCount: Int
                     if wantsANEAudio,
@@ -2363,7 +2370,7 @@ public actor MLXSwiftLMEmbeddingGemma2Engine: EmbeddingEngine {
             let endIdx = min(pcmSamples.count, Int((endSec * sr).rounded()))
             if endIdx > startIdx {
                 let slice = Array(pcmSamples[startIdx..<endIdx])
-                if let mel = ANECoreMLRuntime.computeAudioLogMel(pcmSamples: slice),
+                if let mel = ANECoreMLRuntime.computeAudioLogMel(pcmSamples: slice, padToSSCPStride: true),
                    let encodedAudio = try await aneRuntime.encodeAudio(
                        melFeatures: mel.features,
                        frameCount: mel.frameCount,
@@ -2425,10 +2432,12 @@ public actor MLXSwiftLMEmbeddingGemma2Engine: EmbeddingEngine {
                     total += 2 + descriptor.videoMaxSoftTokens
                 }
             case .audio(let url):
-                if let pcm = try? await ArtifactProcessor.decodeMonoPCM(for: url), pcm.count >= 400 {
-                    let capped = min(pcm.count, 480_000)
-                    let rawFrames = 1 + (capped - 400) / 160
-                    let audioTokens = min(750, max(1, (((rawFrames + 1) / 2) + 1) / 2))
+                if let pcm = try? await ArtifactProcessor.decodeMonoPCM(for: url) {
+                    let rawFrames = ANECoreMLRuntime.audioMelFrameCount(
+                        forSampleCount: pcm.count,
+                        padToSSCPStride: true
+                    )
+                    let audioTokens = ANECoreMLRuntime.audioTokenCount(forMelFrameCount: rawFrames)
                     total += 2 + audioTokens
                 } else {
                     total += 2
