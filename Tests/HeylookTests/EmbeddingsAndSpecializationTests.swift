@@ -1053,4 +1053,195 @@ struct EmbeddingsAndSpecializationTests {
         #expect(codeRes.promptName == "CodeRetrieval")
         #expect(codeRes.prefix == "task: code retrieval | query: ")
     }
+
+    @Test("HybridLocalEmbeddingEngine rejects media placeholder tokens next to media with 400, GET /v1/models omits chat fields on embedding rows, and VisionANE selects 16:9 / 9:16 buckets")
+    func testPlaceholderGuardEmbeddingModelsRowAndWidescreenBuckets() async throws {
+        let sandbox = try TestTempSandbox(prefix: "heylook_emb_p4")
+        defer { sandbox.cleanup() }
+
+        // 1. Placeholder 400 guard in HybridLocalEmbeddingEngine (both text-before-media and media-before-text)
+        let bundleDir = sandbox.modelsDir.appendingPathComponent("emb-ane-ph", isDirectory: true)
+        let coremlDir = bundleDir.appendingPathComponent("coreml", isDirectory: true)
+        try FileManager.default.createDirectory(at: coremlDir, withIntermediateDirectories: true)
+        try """
+        {
+          "model_type": "embedding_gemma2",
+          "image_token_id": 258880,
+          "audio_token_id": 258881,
+          "video_token_id": 258884,
+          "text_config": {"hidden_size": 512, "num_hidden_layers": 24, "embedding_dim": 768},
+          "vision_config": {"default_output_length": 280},
+          "audio_config": {"hidden_size": 1024}
+        }
+        """.write(to: bundleDir.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+        try """
+        {
+          "normalizer": {"type": "Replace", "pattern": {"String": " "}, "content": "▁"},
+          "added_tokens": [
+            {"id": 258880, "content": "<|image|>", "special": true},
+            {"id": 258881, "content": "<|audio|>", "special": true},
+            {"id": 258884, "content": "<|video|>", "special": true}
+          ],
+          "model": {
+            "type": "BPE",
+            "vocab": {
+              "<pad>": 0, "<eos>": 1, "<bos>": 2, "<unk>": 3,
+              "▁": 4, "a": 5, "b": 6, "▁a": 7
+            },
+            "merges": [["▁", "a"]]
+          }
+        }
+        """.write(to: bundleDir.appendingPathComponent("tokenizer.json"), atomically: true, encoding: .utf8)
+
+        let textBundle = coremlDir.appendingPathComponent("EmbeddingGemma2TextANE.mlmodelc", isDirectory: true)
+        try FileManager.default.createDirectory(at: textBundle, withIntermediateDirectories: true)
+        try Data([0x01]).write(to: textBundle.appendingPathComponent("coremldata.bin"))
+        try """
+        [{"functions": [{"name": "seq_512", "inputSchema": [{"name": "packed_input", "shape": "[1, 512, 513]"}]}]}]
+        """.write(to: textBundle.appendingPathComponent("metadata.json"), atomically: true, encoding: .utf8)
+
+        let visBundle = coremlDir.appendingPathComponent("EmbeddingGemma2VisionANE.mlmodelc", isDirectory: true)
+        try FileManager.default.createDirectory(at: visBundle, withIntermediateDirectories: true)
+        try Data([0x01]).write(to: visBundle.appendingPathComponent("coremldata.bin"))
+        let tenShapeMeta = """
+        [{
+          "inputSchema": [{
+            "name": "pixels",
+            "enumeratedShapes": "[[1,3,384,720],[1,3,480,672],[1,3,528,528],[1,3,672,480],[1,3,720,384],[1,3,576,1056],[1,3,672,960],[1,3,768,768],[1,3,960,672],[1,3,1056,576]]"
+          }]
+        }]
+        """
+        try tenShapeMeta.write(to: visBundle.appendingPathComponent("metadata.json"), atomically: true, encoding: .utf8)
+
+        // 10-shape VisionANE metadata maps cleanly to canonical [140, 280] tiers
+        #expect(ANETowerInspector.visionTokenBuckets(in: bundleDir) == [140, 280])
+
+        let engine = HybridLocalEmbeddingEngine(checkpointURL: bundleDir, computeOptions: .allNeuralEngine)
+        let fakeImagePart = EmbeddingPart.media(
+            kind: .image,
+            mimeType: "image/jpeg",
+            data: Data([0xFF, 0xD8, 0xFF, 0xD9]),
+            url: nil
+        )
+        let cases: [[EmbeddingPart]] = [
+            [.text("photo <|image|> caption"), fakeImagePart],
+            [fakeImagePart, .text("trailing <|audio|> tag")],
+            [.text("clip <|video|>"), fakeImagePart],
+        ]
+        for parts in cases {
+            do {
+                _ = try await engine.embedBatch([EmbeddingInput(parts: parts)], dimensions: 768)
+                Issue.record("Expected 400 EmbeddingValidationError for placeholder token next to media")
+            } catch let valErr as EmbeddingValidationError {
+                #expect(valErr.statusCode == 400)
+                #expect(valErr.localizedDescription.contains("placeholder"))
+            }
+        }
+
+        // 2. GET /v1/models omits chat decoding/cache/settings/template fields on embedding rows
+        let harness = try TestRouterHarness()
+        _ = await harness.registerStub(
+            id: "emb-ane-ph",
+            provider: .coreai,
+            modelPath: bundleDir.path,
+            supportsVision: true,
+            supportsAudio: false,
+            supportsEmbeddings: true,
+            supportsThinking: false,
+            isLoaded: false
+        )
+        let modelsResp = await harness.send("GET", "/v1/models")
+        #expect(modelsResp.status == 200)
+        let modelsJSON = try TestFixtures.decodeJSONObject(modelsResp.body)
+        let rows = try #require(modelsJSON["data"] as? [[String: Any]])
+        let embRow = try #require(rows.first { ($0["id"] as? String) == "emb-ane-ph" })
+        let caps = try #require(embRow["capabilities"] as? [String])
+        #expect(caps.contains("embedding"))
+        #expect(!caps.contains("chat"))
+        #expect((embRow["sampler_defaults"] as? [String: Any])?.isEmpty == true)
+        #expect((embRow["sampler_sources"] as? [String: String])?.isEmpty == true)
+
+        let eng = try #require(embRow["engine"] as? [String: Any])
+        #expect((eng["cache"] as? [String: Any])?.isEmpty == true)
+        #expect((eng["settings"] as? [String: Any])?.isEmpty == true)
+        #expect(eng["thinking"] is NSNull)
+        let decoding = try #require(eng["decoding"] as? [String: [String: Any]])
+        #expect(decoding["mode"]?["provenance"] as? String == "not_applicable")
+        #expect(decoding["mode"]?["value"] is NSNull)
+        #expect(decoding["request_fields"]?["provenance"] as? String == "not_applicable")
+        #expect(decoding["request_fields"]?["value"] is NSNull)
+        let spec = try #require(eng["speculative"] as? [String: [String: Any]])
+        #expect(spec["drafter"]?["provenance"] as? String == "not_applicable")
+        let tpl = try #require(eng["template"] as? [String: [String: Any]])
+        #expect(tpl["origin"]?["provenance"] as? String == "not_applicable")
+        let embObj = try #require(eng["embedding"] as? [String: Any])
+        #expect(embObj["vision_tokens"] as? [Int] == [140, 280])
+
+        // 3. Vision ANE 16:9 and 9:16 bucket selection
+        func makeImage(width: Int, height: Int) throws -> CGImage {
+            let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+            let ctx = try #require(CGContext(
+                data: nil,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: width * 4,
+                space: cs,
+                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+            ))
+            return try #require(ctx.makeImage())
+        }
+
+        let wide16x9 = try makeImage(width: 1920, height: 1080)
+        let wide280 = try #require(ANECoreMLRuntime.prepareImagePixels(from: wide16x9))
+        #expect(wide280.height == 576 && wide280.width == 1056)
+        let wide140 = try #require(ANECoreMLRuntime.prepareImagePixels(from: wide16x9, visionTokens: 140))
+        #expect(wide140.height == 384 && wide140.width == 720)
+        let wideVideo = try #require(ANECoreMLRuntime.prepareImagePixels(from: wide16x9, forVideoBudget: true))
+        #expect(wideVideo.height == 384 && wideVideo.width == 720)
+
+        let tall9x16 = try makeImage(width: 1080, height: 1920)
+        let tall280 = try #require(ANECoreMLRuntime.prepareImagePixels(from: tall9x16))
+        #expect(tall280.height == 1056 && tall280.width == 576)
+        let tall140 = try #require(ANECoreMLRuntime.prepareImagePixels(from: tall9x16, visionTokens: 140))
+        #expect(tall140.height == 720 && tall140.width == 384)
+
+        let phoneTall = try makeImage(width: 1170, height: 2532)
+        let phone280 = try #require(ANECoreMLRuntime.prepareImagePixels(from: phoneTall))
+        #expect(phone280.height == 1056 && phone280.width == 576)
+
+        // 4. Stale defaultEmbeddingEngine pointing at a non-existent dir with the same modelID
+        //    must NOT hijack a registered model at a real checkpoint directory.
+        let missingDir = sandbox.rootURL.appendingPathComponent("missing/emb-ane-ph", isDirectory: true)
+        let staleDefault = HybridLocalEmbeddingEngine(checkpointURL: missingDir, computeOptions: .allNeuralEngine)
+        #expect(staleDefault.modelID == "emb-ane-ph")
+        #expect(staleDefault.checkpointDirectoryURL == missingDir)
+        let hijackHarness = try TestRouterHarness(embeddingEngine: staleDefault)
+        _ = await hijackHarness.registerStub(
+            id: "emb-ane-ph",
+            provider: .coreai,
+            modelPath: bundleDir.path,
+            supportsVision: true,
+            supportsAudio: false,
+            supportsEmbeddings: true,
+            supportsThinking: false,
+            isLoaded: false
+        )
+        // Because bundleDir has tokenizer.json with <|image|>, hitting placeholder guard proves
+        // WorkbenchService resolved bundleDir rather than staleDefault (which has no tokenizer.json -> 503).
+        let phResp = try await hijackHarness.sendJSON(
+            "POST",
+            "/v1/embeddings",
+            object: [
+                "model": "emb-ane-ph",
+                "input": [[
+                    "content": [
+                        ["type": "text", "text": "bad <|image|>"],
+                        ["type": "image", "source": ["type": "base64", "media_type": "image/jpeg", "data": Data([0xFF, 0xD8, 0xFF, 0xD9]).base64EncodedString()]],
+                    ],
+                ]],
+            ]
+        )
+        #expect(phResp.status == 400)
+    }
 }

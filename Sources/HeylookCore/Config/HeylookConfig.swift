@@ -2344,22 +2344,75 @@ public struct HeylookConfig: Codable, Sendable, Equatable {
             engineDefaultName = "remote"
         }
 
+        let isEmbedding = description.supportsEmbeddings.value
+
         let lengthFact = Fact<Int>(
             value: description.contextSize.value,
             provenance: description.contextSize.provenance,
             source: description.contextSize.provenance == .configured
                 ? "ctx_size configured for this model"
-                : "model checkpoint metadata"
+                : (isEmbedding ? "embedding context limit" : "model checkpoint metadata")
         )
         let runningFact: Fact<Int> = if description.provider == .mlx || description.provider == .coreai {
             Fact<Int>(
                 provenance: .notApplicable,
-                source: "\(runtimeName) grows KV allocations dynamically rather than fixing a context slot"
+                source: isEmbedding
+                    ? "embedding operation"
+                    : "\(runtimeName) grows KV allocations dynamically rather than fixing a context slot"
             )
         } else if let runningContextLength, description.isLoaded {
             Fact<Int>(value: runningContextLength, provenance: .observed, source: "llama-server /props at ready")
         } else {
             Fact<Int>(provenance: .unknown, source: "not loaded")
+        }
+
+        if isEmbedding {
+            let embNA = Fact<String>(provenance: .notApplicable, source: "embedding operation")
+            let embNABool = Fact<Bool>(provenance: .notApplicable, source: "embedding operation")
+            let embNACaps = Fact<[String: Bool]>(provenance: .notApplicable, source: "embedding operation")
+            let embNAFields = Fact<[String]>(provenance: .notApplicable, source: "embedding operation")
+
+            var mods = ["text"]
+            if description.supportsVision.value { mods.append(contentsOf: ["image", "video"]) }
+            if description.supportsAudio.value { mods.append("audio") }
+            let prompts = (loadJSONDictionary(at: dirURL.appendingPathComponent("config_sentence_transformers.json"))?["prompts"] as? [String: String]) ?? [:]
+            let embeddingFacts = EngineEmbeddingFacts(
+                modalities: mods,
+                dimensions: [128, 256, 512, 768],
+                nativeDimensions: 768,
+                maxInputTokens: description.contextSize.value,
+                prompts: prompts,
+                normalization: "l2",
+                videoAudio: "separate_audio_block",
+                limits: EngineEmbeddingLimits(),
+                computePlacement: description.computePlacement.value.rawValue
+            )
+
+            return EngineContract(
+                runtime: Fact<String>(value: runtimeName, provenance: .derived, source: runtimeDesc),
+                context: EngineContextFacts(length: lengthFact, running: runningFact),
+                template: EngineTemplateFacts(
+                    origin: embNA,
+                    path: embNA,
+                    sha256: embNA,
+                    runningSha256: embNA,
+                    prefixStable: embNABool,
+                    caps: embNACaps
+                ),
+                settings: [:],
+                cache: [:],
+                thinking: nil,
+                speculative: EngineSpeculativeFacts(
+                    drafter: embNA,
+                    type: embNA,
+                    inForce: embNABool
+                ),
+                decoding: EngineDecodingFacts(
+                    mode: embNA,
+                    requestFields: embNAFields
+                ),
+                embedding: embeddingFacts
+            )
         }
 
         let tplOrigin = Fact<String>(
@@ -2407,20 +2460,15 @@ public struct HeylookConfig: Codable, Sendable, Equatable {
             caps: capsFact
         )
 
-        let isEmbedding = description.supportsEmbeddings.value
-        let resolvedVendorSamplers = isEmbedding
-            ? nil
-            : (description.provider == .gguf
-                ? firstGGUFFile(in: dirURL).flatMap { GGUFHeaderReader.readFileHeader(at: $0)?.vendorSampling }
-                : loadVendorSampling(in: dirURL))
-        let samplerSummary: SamplerCascade.ModelSamplerSummary? = isEmbedding
-            ? nil
-            : SamplerCascade.resolveModelDefaults(
-                vendor: resolvedVendorSamplers,
-                modelSidecar: activeSidecar?.sampling,
-                thinkingCapable: description.supportsThinking.value
-            )
-        let unstoredSamplerSummary: SamplerCascade.ModelSamplerSummary? = (!isEmbedding && activeSidecar != nil)
+        let resolvedVendorSamplers = description.provider == .gguf
+            ? firstGGUFFile(in: dirURL).flatMap { GGUFHeaderReader.readFileHeader(at: $0)?.vendorSampling }
+            : loadVendorSampling(in: dirURL)
+        let samplerSummary: SamplerCascade.ModelSamplerSummary? = SamplerCascade.resolveModelDefaults(
+            vendor: resolvedVendorSamplers,
+            modelSidecar: activeSidecar?.sampling,
+            thinkingCapable: description.supportsThinking.value
+        )
+        let unstoredSamplerSummary: SamplerCascade.ModelSamplerSummary? = activeSidecar != nil
             ? SamplerCascade.resolveModelDefaults(
                 vendor: resolvedVendorSamplers,
                 modelSidecar: nil,
@@ -2478,7 +2526,7 @@ public struct HeylookConfig: Codable, Sendable, Equatable {
 
         let decodingFacts = EngineDecodingFacts(
             mode: Fact<String>(
-                value: description.supportsEmbeddings.value ? "embedding" : "autoregressive",
+                value: "autoregressive",
                 provenance: .derived,
                 source: "derived from checkpoint configuration"
             ),
@@ -2502,33 +2550,11 @@ public struct HeylookConfig: Codable, Sendable, Equatable {
             ),
         ]
 
-        let thinkingFacts: EngineThinkingFacts? = description.supportsEmbeddings.value || description.isSpeechRecognizer
+        let thinkingFacts: EngineThinkingFacts? = description.isSpeechRecognizer
             ? nil
             : description.thinkingControls?.toEngineThinkingFacts(
                 templateName: tplState.template.isEmpty ? nil : EngineSanitization.publicPathString(tplState.source)
             )
-
-        let embeddingFacts: EngineEmbeddingFacts? = if description.supportsEmbeddings.value {
-            {
-                var mods = ["text"]
-                if description.supportsVision.value { mods.append(contentsOf: ["image", "video"]) }
-                if description.supportsAudio.value { mods.append("audio") }
-                let prompts = (loadJSONDictionary(at: dirURL.appendingPathComponent("config_sentence_transformers.json"))?["prompts"] as? [String: String]) ?? [:]
-                return EngineEmbeddingFacts(
-                    modalities: mods,
-                    dimensions: [128, 256, 512, 768],
-                    nativeDimensions: 768,
-                    maxInputTokens: description.contextSize.value,
-                    prompts: prompts,
-                    normalization: "l2",
-                    videoAudio: "separate_audio_block",
-                    limits: EngineEmbeddingLimits(),
-                    computePlacement: description.computePlacement.value.rawValue
-                )
-            }()
-        } else {
-            nil
-        }
 
         return EngineContract(
             runtime: Fact<String>(value: runtimeName, provenance: .derived, source: runtimeDesc),
@@ -2539,7 +2565,7 @@ public struct HeylookConfig: Codable, Sendable, Equatable {
             thinking: thinkingFacts,
             speculative: speculativeFacts,
             decoding: decodingFacts,
-            embedding: embeddingFacts
+            embedding: nil
         )
     }
 

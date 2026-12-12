@@ -1454,12 +1454,18 @@ public actor WorkbenchService: WorkbenchBackend {
         if let cached = cachedEmbeddingEnginesByModel[desc.modelID] {
             return (cached, usesGPU)
         }
+        let dirURL = HeylookConfig.resolveModelDirectoryURL(from: desc.modelPath)
         if hasCustomEmbeddingEngine && desc.modelID == defaultEmbeddingEngine.modelID {
-            return (defaultEmbeddingEngine, usesGPU)
+            if let customDir = defaultEmbeddingEngine.checkpointDirectoryURL {
+                if customDir.standardizedFileURL == dirURL.standardizedFileURL {
+                    return (defaultEmbeddingEngine, usesGPU)
+                }
+            } else {
+                return (defaultEmbeddingEngine, usesGPU)
+            }
         }
         if desc.provider == .gguf {
             #if os(macOS)
-            let dirURL = HeylookConfig.resolveModelDirectoryURL(from: desc.modelPath)
             let sidecar = HeylookConfig.loadSidecar(in: dirURL)
             let mmprojPath = sidecar?.extraConfig["mmproj_path"]?.stringValue
             let ggufEngine = try GGUFEmbeddingEngine(
@@ -1475,7 +1481,6 @@ public actor WorkbenchService: WorkbenchBackend {
             throw WorkbenchError.serviceUnavailable("GGUF out-of-process embeddings require macOS")
             #endif
         }
-        let dirURL = HeylookConfig.resolveModelDirectoryURL(from: desc.modelPath)
         let computeOptions: ModelComputeOptions
         if desc.provider == .coreai || desc.computePlacement.value == .ane {
             computeOptions = .allNeuralEngine

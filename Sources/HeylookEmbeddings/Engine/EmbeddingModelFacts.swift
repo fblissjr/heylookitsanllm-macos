@@ -178,9 +178,10 @@ public enum EmbeddingModelFacts {
             guard isGemma2Emb || hasPooling || !descriptor.prompts.isEmpty else {
                 return nil
             }
+            let effectivePlacement = provider == .coreai ? "ane" : computePlacement
             return fromCheckpoint(
                 descriptor,
-                computePlacement: computePlacement,
+                computePlacement: effectivePlacement,
                 modelPath: modelPath
             )
         case .remote:

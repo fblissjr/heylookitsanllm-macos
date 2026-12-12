@@ -846,6 +846,7 @@ public struct CheckpointPieceTokenizer: Sendable {
 public actor HybridLocalEmbeddingEngine: EmbeddingEngine {
     public nonisolated let modelID: String
     public nonisolated let checkpointURL: URL
+    public nonisolated var checkpointDirectoryURL: URL? { checkpointURL }
     public nonisolated let computeOptions: ModelComputeOptions
     public nonisolated let hasCompiledANETowers: Bool
     public nonisolated let hasCompiledANEVision: Bool
@@ -1445,6 +1446,18 @@ public actor HybridLocalEmbeddingEngine: EmbeddingEngine {
             descriptor.videoTokenID,
             descriptor.audioTokenID,
         ]
+        if hasMediaParts {
+            for part in item.parts {
+                if case .text(let s) = part, !s.isEmpty {
+                    if pieceTokenizer.encode(s).contains(where: mediaPlaceholderIDs.contains) {
+                        throw EmbeddingValidationError.invalidInput(
+                            statusCode: 400,
+                            detail: "input[\(itemIndex)]: text next to media must not contain placeholder tokens"
+                        )
+                    }
+                }
+            }
+        }
 
         if !promptPrefix.isEmpty && !item.hasNonWhitespaceText {
             didPrependPrompt = true
@@ -1590,6 +1603,7 @@ public actor HybridLocalEmbeddingEngine: EmbeddingEngine {
 public actor MLXSwiftLMEmbeddingGemma2Engine: EmbeddingEngine {
     public nonisolated let modelID: String
     public nonisolated let checkpointURL: URL
+    public nonisolated var checkpointDirectoryURL: URL? { checkpointURL }
     public nonisolated let computeOptions: ModelComputeOptions
     public nonisolated let nativeDimensions: Int = Matryoshka.gemma2NativeDimensions
     public nonisolated let supportedDimensions: [Int] = Matryoshka.gemma2Dimensions
@@ -2618,6 +2632,18 @@ public actor MLXSwiftLMEmbeddingGemma2Engine: EmbeddingEngine {
             descriptor.audioTokenID,
         ]
         let hasMedia = !prep.isTextOnly
+        if hasMedia {
+            for part in prep.resolvedParts {
+                if case .text(let rawText) = part, !rawText.isEmpty {
+                    if tokenizer.encode(text: rawText, addSpecialTokens: false).contains(where: mediaPlaceholderIDs.contains) {
+                        throw EmbeddingValidationError.invalidInput(
+                            statusCode: 400,
+                            detail: "input[\(prep.index)]: text next to media must not contain placeholder tokens"
+                        )
+                    }
+                }
+            }
+        }
 
         if !prep.promptPrefix.isEmpty && !prep.item.hasNonWhitespaceText {
             didPrependPrompt = true

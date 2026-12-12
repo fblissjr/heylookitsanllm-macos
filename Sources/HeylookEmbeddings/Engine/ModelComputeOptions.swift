@@ -582,12 +582,18 @@ public enum ANETowerInspector {
 /// or `.cpuOnly`), enabling both Hybrid (ANE media + MLX GPU fusion) and 100% ANE execution.
 public actor ANECoreMLRuntime {
     public static let supportedVisionBuckets: Set<[Int]> = [
+        // Compact (<=140 soft-token tier)
+        [384, 720],
         [480, 672],
-        [672, 480],
         [528, 528],
+        [672, 480],
+        [720, 384],
+        // Large (<=280 soft-token tier)
+        [576, 1056],
         [672, 960],
-        [960, 672],
         [768, 768],
+        [960, 672],
+        [1056, 576],
     ]
     public static let supportedTextSequenceBuckets: [Int] = [64, 320, 512, 768, 1024]
     public static let audioMelFrames: Int = 2999
@@ -737,7 +743,7 @@ public actor ANECoreMLRuntime {
         }
         let forceCompact = (visionTokens == 140)
         let forceLarge = (visionTokens == 280)
-        let maxEdge = (forceCompact || (forVideoBudget && !forceLarge)) ? 672 : 960
+        let maxEdge = (forceCompact || (forVideoBudget && !forceLarge)) ? 720 : 1056
         let thumbOptions: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
@@ -762,25 +768,33 @@ public actor ANECoreMLRuntime {
         let aspect = Double(srcW) / Double(srcH)
 
         // When `visionTokens` is explicitly passed (`140` or `280`), honor it verbatim; otherwise
-        // avoid upscaling compact images (<=672px) into 280-token buckets.
+        // avoid upscaling compact images (<=720px & <=140-token pixel budget) into 280-token buckets.
         let useCompactBucket: Bool
         if let visionTokens {
             useCompactBucket = visionTokens <= 140
         } else {
-            useCompactBucket = forVideoBudget || (max(srcW, srcH) <= 672 && (srcW * srcH) <= 480 * 672)
+            useCompactBucket = forVideoBudget || (max(srcW, srcH) <= 720 && (srcW * srcH) <= 480 * 672)
         }
         let (targetH, targetW): (Int, Int)
         if useCompactBucket {
-            if aspect > 1.15 {
+            if aspect >= 1.62 {
+                (targetH, targetW) = (384, 720)
+            } else if aspect > 1.15 {
                 (targetH, targetW) = (480, 672)
+            } else if aspect <= 0.617 {
+                (targetH, targetW) = (720, 384)
             } else if aspect < 0.87 {
                 (targetH, targetW) = (672, 480)
             } else {
                 (targetH, targetW) = (528, 528)
             }
         } else {
-            if aspect > 1.15 {
+            if aspect >= 1.62 {
+                (targetH, targetW) = (576, 1056)
+            } else if aspect > 1.15 {
                 (targetH, targetW) = (672, 960)
+            } else if aspect <= 0.617 {
+                (targetH, targetW) = (1056, 576)
             } else if aspect < 0.87 {
                 (targetH, targetW) = (960, 672)
             } else {

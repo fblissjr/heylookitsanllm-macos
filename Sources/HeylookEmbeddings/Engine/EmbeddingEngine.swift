@@ -495,6 +495,7 @@ public protocol EmbeddingEngine: Sendable {
     var modelID: String { get }
     var nativeDimensions: Int { get }
     var supportedDimensions: [Int] { get }
+    var checkpointDirectoryURL: URL? { get }
 
     func embedBatch(
         _ inputs: [EmbeddingInput],
@@ -527,6 +528,8 @@ public extension EmbeddingEngine {
             elapsedMS: elapsedMS
         )
     }
+
+    var checkpointDirectoryURL: URL? { nil }
 
     func unload() async {}
 }

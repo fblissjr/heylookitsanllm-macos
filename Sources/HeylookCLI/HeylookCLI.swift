@@ -445,11 +445,10 @@ struct HeylookCLI {
                 maxQueueDepth: cfg.maxQueueDepth
             )
             let registered = await registerConfiguredModels(into: scheduler)
-            let embeddingEngine = makeEmbeddingEngine(computeOptions: .hybridANETowers)
             let router = HeylookRouter(
                 store: store,
                 scheduler: scheduler,
-                embeddingEngine: embeddingEngine,
+                embeddingEngine: nil,
                 bindHost: cfg.serverHost,
                 allowedHosts: cfg.allowedHosts,
                 adminToken: cfg.adminToken ?? ProcessInfo.processInfo.environment["HEYLOOK_ADMIN_TOKEN"]

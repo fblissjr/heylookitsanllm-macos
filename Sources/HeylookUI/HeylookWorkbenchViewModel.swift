@@ -463,7 +463,7 @@ public final class HeylookWorkbenchViewModel {
             store: sqliteStore,
             scheduler: computeScheduler,
             registry: reqRegistry,
-            embeddingEngine: embControllerInitEngine,
+            embeddingEngine: embeddingEngine,
             bindHost: cfg.serverHost,
             allowedHosts: cfg.allowedHosts,
             adminToken: cfg.adminToken ?? ProcessInfo.processInfo.environment["HEYLOOK_ADMIN_TOKEN"],
