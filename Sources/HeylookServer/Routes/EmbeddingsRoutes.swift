@@ -260,7 +260,13 @@ public enum EmbeddingsRoutes {
                         }
                         do {
                             if blockType == "video" {
-                                let samplingRaw = winDict["sampling"] as? String
+                                var samplingRaw: String? = nil
+                                if let rawSampling = winDict["sampling"], !(rawSampling is NSNull) {
+                                    guard let str = rawSampling as? String else {
+                                        throw WorkbenchError.unprocessable(message: "windows.sampling must be a string ('fps' or 'content')")
+                                    }
+                                    samplingRaw = str
+                                }
                                 let validatedWin = try VideoWindowOptions.validated(
                                     seconds: secs,
                                     stride: strideVal,

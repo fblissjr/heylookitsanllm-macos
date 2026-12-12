@@ -836,16 +836,17 @@ public enum ArtifactProcessor {
         targetSampleRate: Double
     ) -> [Float] {
         guard !samples.isEmpty, sourceSampleRate > 0, targetSampleRate > 0 else { return [] }
-        if abs(sourceSampleRate - targetRate(targetSampleRate)) < 0.5 {
+        if abs(sourceSampleRate - targetSampleRate) < 0.5 {
             return samples
         }
 
         let outCountEst = max(1, Int((Double(samples.count) * targetSampleRate / sourceSampleRate).rounded()))
+        let chunkCapacity = AVAudioFrameCount(min(max(outCountEst + 64, 4096), 262_144))
         if let srcFmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sourceSampleRate, channels: 1, interleaved: false),
            let dstFmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: targetSampleRate, channels: 1, interleaved: false),
            let converter = AVAudioConverter(from: srcFmt, to: dstFmt),
            let inBuf = AVAudioPCMBuffer(pcmFormat: srcFmt, frameCapacity: AVAudioFrameCount(samples.count)),
-           let outBuf = AVAudioPCMBuffer(pcmFormat: dstFmt, frameCapacity: AVAudioFrameCount(outCountEst + 64)) {
+           let outBuf = AVAudioPCMBuffer(pcmFormat: dstFmt, frameCapacity: chunkCapacity) {
             inBuf.frameLength = AVAudioFrameCount(samples.count)
             if let dstPtr = inBuf.floatChannelData?[0] {
                 samples.withUnsafeBufferPointer { srcPtr in
@@ -856,20 +857,34 @@ public enum ArtifactProcessor {
                 var didSupply = false
             }
             let feedState = FeedState()
+            var converted: [Float] = []
+            converted.reserveCapacity(outCountEst + 64)
             var convError: NSError?
-            let status = converter.convert(to: outBuf, error: &convError) { _, outStatus in
-                if feedState.didSupply {
-                    outStatus.pointee = .endOfStream
-                    return nil
+            var conversionSucceeded = true
+            while true {
+                outBuf.frameLength = 0
+                let status = converter.convert(to: outBuf, error: &convError) { _, outStatus in
+                    if feedState.didSupply {
+                        outStatus.pointee = .endOfStream
+                        return nil
+                    }
+                    feedState.didSupply = true
+                    outStatus.pointee = .haveData
+                    return inBuf
                 }
-                feedState.didSupply = true
-                outStatus.pointee = .haveData
-                return inBuf
+                if convError != nil || status == .error {
+                    conversionSucceeded = false
+                    break
+                }
+                if outBuf.frameLength > 0, let outPtr = outBuf.floatChannelData?[0] {
+                    converted.append(contentsOf: UnsafeBufferPointer(start: outPtr, count: Int(outBuf.frameLength)))
+                }
+                if status == .endOfStream || (status == .inputRanDry && feedState.didSupply) || outBuf.frameLength == 0 {
+                    break
+                }
             }
-            if (status == .haveData || status == .endOfStream), convError == nil,
-               outBuf.frameLength > 0,
-               let outPtr = outBuf.floatChannelData?[0] {
-                return Array(UnsafeBufferPointer(start: outPtr, count: Int(outBuf.frameLength)))
+            if conversionSucceeded && !converted.isEmpty {
+                return converted
             }
         }
 
@@ -884,8 +899,6 @@ public enum ArtifactProcessor {
         vDSP_vlint(samples, positions, 1, &resampled, 1, vDSP_Length(outCountEst), vDSP_Length(samples.count))
         return resampled
     }
-
-    private static func targetRate(_ r: Double) -> Double { r }
 
     public static func encodeWAV16Mono(samples: [Float], sampleRate: Int = audioSampleRate) -> Data {
         let numSamples = samples.count

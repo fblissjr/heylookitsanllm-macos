@@ -1469,7 +1469,6 @@ public final class HeylookWorkbenchViewModel {
         set { embeddings[computeUnitFor: component] = newValue }
     }
     public var activeQueryTowersLabel: String { embeddings.activeQueryTowersLabel }
-    public var isActiveEmbeddingEngineSynthetic: Bool { embeddings.isActiveEmbeddingEngineSynthetic }
     public func syncEmbeddingEngineToRouter() async { await embeddings.syncEmbeddingEngineToRouter() }
     public func setupEmbeddingCoordinator() { embeddings.setupEmbeddingCoordinator() }
     public func refreshComputeReports() { embeddings.refreshComputeReports() }

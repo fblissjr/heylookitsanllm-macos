@@ -788,25 +788,98 @@ public actor ANECoreMLRuntime {
             }
         }
 
-        var rgba = [UInt8](repeating: 0, count: targetW * targetH * 4)
+        return rasterizeCHW(cgImage: cgImage, targetHeight: targetH, targetWidth: targetW)
+    }
+
+    /// Computes EmbeddingGemma 2 aspect-preserving `(height, width)` aligned to `patchSize * poolingKernelSize` (48 px)
+    /// for GPU vision paths supporting arbitrary `vision_tokens` budgets (`70, 140, 280, 560, 1120`).
+    public static func aspectPreservingTargetSize(
+        width: Int,
+        height: Int,
+        maxSoftTokens: Int = 280,
+        patchSize: Int = 16,
+        poolingKernelSize: Int = 3
+    ) -> (height: Int, width: Int) {
+        let clampedBudget = max(1, maxSoftTokens)
+        let sideMultiple = max(1, patchSize * poolingKernelSize)
+        let kernelArea = poolingKernelSize * poolingKernelSize
+        let maxPatches = clampedBudget * kernelArea
+        let targetPixels = Double(maxPatches * patchSize * patchSize)
+        let h = Double(max(1, height))
+        let w = Double(max(1, width))
+        let factor = (targetPixels / max(h * w, 1.0)).squareRoot()
+        var targetH = Int((factor * h / Double(sideMultiple)).rounded(.down))
+        var targetW = Int((factor * w / Double(sideMultiple)).rounded(.down))
+        if targetH == 0 {
+            targetH = 1
+            targetW = max(1, min(Int((w / max(h, 1.0)).rounded(.down)), clampedBudget))
+        } else if targetW == 0 {
+            targetW = 1
+            targetH = max(1, min(Int((h / max(w, 1.0)).rounded(.down)), clampedBudget))
+        }
+        return (targetH * sideMultiple, targetW * sideMultiple)
+    }
+
+    /// Decodes upright sRGB `[1, 3, height, width]` pixels in `[0, 1]` using aspect-preserving 48 px geometry
+    /// for MLX GPU vision encoding (no ANE fixed-bucket aspect distortion).
+    public static func prepareAspectPreservingImagePixels(
+        from imageURL: URL,
+        maxSoftTokens: Int = 280
+    ) -> (pixels: [Float], height: Int, width: Int)? {
+        guard let src = CGImageSourceCreateWithURL(imageURL as CFURL, nil) else {
+            return nil
+        }
+        let maxEdge = max(672, Int((Double(maxSoftTokens) * 48.0 * 48.0).squareRoot().rounded(.up)) * 2)
+        let thumbOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxEdge,
+        ]
+        if let oriented = CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOptions as CFDictionary) {
+            return prepareAspectPreservingImagePixels(from: oriented, maxSoftTokens: maxSoftTokens)
+        }
+        guard let cgImage = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+            return nil
+        }
+        return prepareAspectPreservingImagePixels(from: cgImage, maxSoftTokens: maxSoftTokens)
+    }
+
+    public static func prepareAspectPreservingImagePixels(
+        from cgImage: CGImage,
+        maxSoftTokens: Int = 280
+    ) -> (pixels: [Float], height: Int, width: Int)? {
+        let (targetH, targetW) = aspectPreservingTargetSize(
+            width: cgImage.width,
+            height: cgImage.height,
+            maxSoftTokens: maxSoftTokens
+        )
+        return rasterizeCHW(cgImage: cgImage, targetHeight: targetH, targetWidth: targetW)
+    }
+
+    private static func rasterizeCHW(
+        cgImage: CGImage,
+        targetHeight: Int,
+        targetWidth: Int
+    ) -> (pixels: [Float], height: Int, width: Int) {
+        var rgba = [UInt8](repeating: 0, count: targetWidth * targetHeight * 4)
         let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
         rgba.withUnsafeMutableBytes { rawPtr in
             guard let base = rawPtr.baseAddress,
                   let ctx = CGContext(
                       data: base,
-                      width: targetW,
-                      height: targetH,
+                      width: targetWidth,
+                      height: targetHeight,
                       bitsPerComponent: 8,
-                      bytesPerRow: targetW * 4,
+                      bytesPerRow: targetWidth * 4,
                       space: colorSpace,
-                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
                   )
             else { return }
             ctx.interpolationQuality = .high
-            ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: targetW, height: targetH))
+            ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
         }
 
-        let planeSize = targetH * targetW
+        let planeSize = targetHeight * targetWidth
         var chw = [Float](repeating: 0, count: 3 * planeSize)
         let inv255: Float = 1.0 / 255.0
         for i in 0..<planeSize {
@@ -814,7 +887,7 @@ public actor ANECoreMLRuntime {
             chw[planeSize + i] = Float(rgba[i * 4 + 1]) * inv255
             chw[2 * planeSize + i] = Float(rgba[i * 4 + 2]) * inv255
         }
-        return (chw, targetH, targetW)
+        return (chw, targetHeight, targetWidth)
     }
 
     /// Zero-pads 16 kHz mono PCM tail to a multiple of `audioSSCPStrideSamples` (`640` samples = `40 ms`),

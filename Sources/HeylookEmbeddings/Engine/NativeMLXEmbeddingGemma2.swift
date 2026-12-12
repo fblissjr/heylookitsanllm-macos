@@ -243,8 +243,14 @@ public enum NativeMLXEmbeddingGemma2 {
             var wordEmbeddingDimension = 768
             if let poolData = try? Data(contentsOf: poolURL),
                let poolJSON = try? JSONSerialization.jsonObject(with: poolData) as? [String: Any] {
-                meanTokens = (poolJSON["pooling_mode_mean_tokens"] as? Bool) ?? true
-                wordEmbeddingDimension = (poolJSON["word_embedding_dimension"] as? NSNumber)?.intValue ?? 768
+                if let modeStr = poolJSON["pooling_mode"] as? String {
+                    meanTokens = modeStr.lowercased() == "mean"
+                } else if let modeBool = poolJSON["pooling_mode_mean_tokens"] as? Bool {
+                    meanTokens = modeBool
+                }
+                wordEmbeddingDimension = (poolJSON["embedding_dimension"] as? NSNumber)?.intValue
+                    ?? (poolJSON["word_embedding_dimension"] as? NSNumber)?.intValue
+                    ?? 768
             }
 
             var fps = 1.0
@@ -287,7 +293,9 @@ public enum NativeMLXEmbeddingGemma2 {
             return CheckpointDescriptor(
                 modelType: (configJSON["model_type"] as? String) ?? "embedding_gemma2",
                 hiddenSize: (textConfig["hidden_size"] as? NSNumber)?.intValue ?? 512,
-                embeddingDim: (configJSON["embedding_dim"] as? NSNumber)?.intValue ?? wordEmbeddingDimension,
+                embeddingDim: (configJSON["embedding_dim"] as? NSNumber)?.intValue
+                    ?? (textConfig["embedding_dim"] as? NSNumber)?.intValue
+                    ?? wordEmbeddingDimension,
                 numHiddenLayers: (textConfig["num_hidden_layers"] as? NSNumber)?.intValue ?? 24,
                 maxInputTokens: maxSeqLength,
                 videoFPS: fps,
@@ -364,14 +372,30 @@ public enum NativeMLXEmbeddingGemma2 {
     }
 }
 
-/// Lightweight SentencePiece/BPE `tokenizer.json` piece encoder used by `HybridLocalEmbeddingEngine`
-/// when `Tokenizers` is not compiled in, eliminating fake Unicode-scalar modulo token IDs.
+/// SentencePiece/BPE `tokenizer.json` encoder used by `HybridLocalEmbeddingEngine`
+/// when `Tokenizers` is not compiled in. Implements exact BPE merge-rank encoding
+/// (matching HuggingFace `tokenizers`), Viterbi Unigram DP, and `added_tokens` splitting.
 public struct CheckpointPieceTokenizer: Sendable {
+    private struct BPEMerge: Sendable {
+        let rank: Int32
+        let mergedID: Int32
+    }
+
+    private struct AddedToken: Sendable {
+        let id: Int
+        let scalars: [UnicodeScalar]
+    }
+
     public let bosTokenID: Int
     public let eosTokenID: Int
     public let unkTokenID: Int
     private let tokenToID: [String: Int]
     private let tokenScores: [String: Float]
+    private let bpeMerges: [UInt64: BPEMerge]
+    private let scalarToID: [UnicodeScalar: Int]
+    private let byteFallbackIDs: [Int?]
+    private let addedTokens: [AddedToken]
+    private let addedFirstScalars: Set<UnicodeScalar>
     private let maxPieceChars: Int
     private let usesSentencePieceSpace: Bool
 
@@ -394,6 +418,7 @@ public struct CheckpointPieceTokenizer: Sendable {
         var maxLen = 1
 
         if let vocabDict = model["vocab"] as? [String: Any] {
+            map.reserveCapacity(vocabDict.count + 32)
             for (piece, rawID) in vocabDict {
                 if let id = (rawID as? NSNumber)?.intValue {
                     map[piece] = id
@@ -402,6 +427,8 @@ public struct CheckpointPieceTokenizer: Sendable {
             }
         } else if let vocabList = model["vocab"] as? [[Any]] {
             // Unigram SentencePiece format: `[["<pad>", 0.0], ["<eos>", 0.0], ["▁the", -3.12], ...]`
+            map.reserveCapacity(vocabList.count + 32)
+            scores.reserveCapacity(vocabList.count)
             for (idx, entry) in vocabList.enumerated() where !entry.isEmpty {
                 if let piece = entry[0] as? String {
                     map[piece] = idx
@@ -413,21 +440,68 @@ public struct CheckpointPieceTokenizer: Sendable {
             }
         }
 
+        var parsedAdded: [AddedToken] = []
         if let added = root["added_tokens"] as? [[String: Any]] {
             for item in added {
                 if let content = item["content"] as? String,
+                   !content.isEmpty,
                    let id = (item["id"] as? NSNumber)?.intValue {
                     map[content] = id
                     if content.count > maxLen { maxLen = content.count }
+                    parsedAdded.append(AddedToken(id: id, scalars: Array(content.unicodeScalars)))
+                }
+            }
+        }
+        parsedAdded.sort { $0.scalars.count > $1.scalars.count }
+        let addedFirst = Set(parsedAdded.compactMap { $0.scalars.first })
+
+        guard !map.isEmpty else { return nil }
+
+        var merges: [UInt64: BPEMerge] = [:]
+        if let rawMerges = model["merges"] as? [Any], !rawMerges.isEmpty {
+            merges.reserveCapacity(rawMerges.count)
+            for (rankIdx, entry) in rawMerges.enumerated() {
+                let a: String
+                let b: String
+                if let arr = entry as? [String], arr.count == 2 {
+                    a = arr[0]
+                    b = arr[1]
+                } else if let line = entry as? String, let splitIdx = line.firstIndex(of: " ") {
+                    a = String(line[..<splitIdx])
+                    b = String(line[line.index(after: splitIdx)...])
+                } else {
+                    continue
+                }
+                if let idA = map[a], let idB = map[b], let mergedID = map[a + b],
+                   idA >= 0, idB >= 0, mergedID >= 0 {
+                    let key = (UInt64(UInt32(idA)) << 32) | UInt64(UInt32(idB))
+                    if merges[key] == nil {
+                        merges[key] = BPEMerge(rank: Int32(rankIdx), mergedID: Int32(mergedID))
+                    }
                 }
             }
         }
 
-        guard !map.isEmpty else { return nil }
+        var scalarMap: [UnicodeScalar: Int] = [:]
+        if !merges.isEmpty {
+            for (piece, id) in map {
+                let scalars = piece.unicodeScalars
+                if scalars.count == 1, let first = scalars.first {
+                    scalarMap[first] = id
+                }
+            }
+        }
+
+        var byteLUT = [Int?](repeating: nil, count: 256)
+        for b in 0..<256 {
+            byteLUT[b] = map[String(format: "<0x%02X>", b)]
+        }
+
         let bos = map["<bos>"] ?? map["<s>"] ?? 2
         let eos = map["<eos>"] ?? map["</s>"] ?? 1
         let unk = map["<unk>"] ?? 3
-        let usesSP = map.keys.contains { $0.contains("▁") }
+        let usesSP = Self.detectSpaceToMetaspace(normalizer: root["normalizer"])
+            ?? map.keys.contains { $0.contains("▁") }
 
         return CheckpointPieceTokenizer(
             bosTokenID: bos,
@@ -435,19 +509,97 @@ public struct CheckpointPieceTokenizer: Sendable {
             unkTokenID: unk,
             tokenToID: map,
             tokenScores: scores,
+            bpeMerges: merges,
+            scalarToID: scalarMap,
+            byteFallbackIDs: byteLUT,
+            addedTokens: parsedAdded,
+            addedFirstScalars: addedFirst,
             maxPieceChars: min(maxLen, 64),
             usesSentencePieceSpace: usesSP
         )
     }
 
+    private static func detectSpaceToMetaspace(normalizer: Any?) -> Bool? {
+        guard let norm = normalizer as? [String: Any],
+              let type = norm["type"] as? String
+        else {
+            return nil
+        }
+        if type == "Replace",
+           let pattern = norm["pattern"] as? [String: Any],
+           pattern["String"] as? String == " ",
+           norm["content"] as? String == "▁" {
+            return true
+        }
+        if type == "Sequence", let children = norm["normalizers"] as? [Any] {
+            for child in children {
+                if detectSpaceToMetaspace(normalizer: child) == true {
+                    return true
+                }
+            }
+        }
+        return nil
+    }
+
     public func encode(_ text: String) -> [Int] {
         guard !text.isEmpty else { return [] }
-        let normalized: String
-        if usesSentencePieceSpace {
-            normalized = text.replacingOccurrences(of: " ", with: "▁")
-        } else {
-            normalized = text
+        guard !addedTokens.isEmpty else {
+            return encodePlainChunk(Array(text.unicodeScalars))
         }
+
+        let scalars = Array(text.unicodeScalars)
+        let n = scalars.count
+        var out: [Int] = []
+        var pos = 0
+        var bufStart = 0
+
+        while pos < n {
+            let cur = scalars[pos]
+            var matched: AddedToken?
+            if addedFirstScalars.contains(cur) {
+                for tok in addedTokens {
+                    let tLen = tok.scalars.count
+                    guard pos + tLen <= n else { continue }
+                    var eq = true
+                    for k in 0..<tLen {
+                        if scalars[pos + k] != tok.scalars[k] {
+                            eq = false
+                            break
+                        }
+                    }
+                    if eq {
+                        matched = tok
+                        break
+                    }
+                }
+            }
+            if let matched {
+                if pos > bufStart {
+                    out.append(contentsOf: encodePlainChunk(Array(scalars[bufStart..<pos])))
+                }
+                out.append(matched.id)
+                pos += matched.scalars.count
+                bufStart = pos
+            } else {
+                pos += 1
+            }
+        }
+        if bufStart < n {
+            out.append(contentsOf: encodePlainChunk(Array(scalars[bufStart..<n])))
+        }
+        return out
+    }
+
+    private func encodePlainChunk(_ rawScalars: [UnicodeScalar]) -> [Int] {
+        guard !rawScalars.isEmpty else { return [] }
+        if !bpeMerges.isEmpty {
+            return encodeBPEChunk(rawScalars)
+        }
+
+        let rawText = String(String.UnicodeScalarView(rawScalars))
+        let normalized = usesSentencePieceSpace
+            ? rawText.replacingOccurrences(of: " ", with: "▁")
+            : rawText
         let chars = Array(normalized)
         let n = chars.count
 
@@ -475,11 +627,9 @@ public struct CheckpointPieceTokenizer: Sendable {
                     }
                 }
                 if !matchedAny {
-                    // Byte fallback `<0xXX>` if present in Gemma vocab, else `<unk>`
                     let charStr = String(chars[i])
                     let utf8Bytes = Array(charStr.utf8)
-                    if utf8Bytes.count == 1,
-                       let byteID = tokenToID[String(format: "<0x%02X>", utf8Bytes[0])] {
+                    if utf8Bytes.count == 1, let byteID = byteFallbackIDs[Int(utf8Bytes[0])] {
                         let cand = bestScore[i] - 20.0
                         if cand > bestScore[i + 1] {
                             bestScore[i + 1] = cand
@@ -507,7 +657,7 @@ public struct CheckpointPieceTokenizer: Sendable {
             return reversedIDs.reversed()
         }
 
-        // Greedy longest-match fallback for BPE vocab dicts
+        // Greedy longest-match fallback for minimal vocab-only test fixtures without merges/scores
         var ids: [Int] = []
         var idx = 0
         while idx < n {
@@ -529,7 +679,7 @@ public struct CheckpointPieceTokenizer: Sendable {
                 let utf8Bytes = Array(String(chars[idx]).utf8)
                 var appendedByte = false
                 for b in utf8Bytes {
-                    if let byteID = tokenToID[String(format: "<0x%02X>", b)] {
+                    if let byteID = byteFallbackIDs[Int(b)] {
                         ids.append(byteID)
                         appendedByte = true
                     }
@@ -541,6 +691,151 @@ public struct CheckpointPieceTokenizer: Sendable {
             }
         }
         return ids
+    }
+
+    private func encodeBPEChunk(_ rawScalars: [UnicodeScalar]) -> [Int] {
+        let spaceScalar = UnicodeScalar(0x20)!
+        let metaspaceScalar = UnicodeScalar(0x2581)!
+
+        var ids: [Int] = []
+        ids.reserveCapacity(rawScalars.count)
+        for rawScalar in rawScalars {
+            let scalar = (usesSentencePieceSpace && rawScalar == spaceScalar) ? metaspaceScalar : rawScalar
+            if let id = scalarToID[scalar] {
+                ids.append(id)
+            } else {
+                var appended = false
+                for b in String(scalar).utf8 {
+                    if let byteID = byteFallbackIDs[Int(b)] {
+                        ids.append(byteID)
+                        appended = true
+                    }
+                }
+                if !appended {
+                    ids.append(unkTokenID)
+                }
+            }
+        }
+
+        let n = ids.count
+        guard n > 1 else { return ids }
+
+        var prev = Array(-1 ..< (n - 1))
+        var next = Array(1 ..< n) + [-1]
+        var alive = [Bool](repeating: true, count: n)
+
+        struct HeapEntry {
+            let rank: Int32
+            let leftIndex: Int
+            let leftID: Int
+            let rightID: Int
+            let mergedID: Int
+
+            @inline(__always)
+            static func precedes(_ a: HeapEntry, _ b: HeapEntry) -> Bool {
+                if a.rank != b.rank { return a.rank < b.rank }
+                return a.leftIndex < b.leftIndex
+            }
+        }
+
+        var heap: [HeapEntry] = []
+        heap.reserveCapacity(n)
+
+        func heapPush(_ entry: HeapEntry) {
+            heap.append(entry)
+            var idx = heap.count - 1
+            while idx > 0 {
+                let parent = (idx - 1) >> 1
+                if HeapEntry.precedes(heap[idx], heap[parent]) {
+                    heap.swapAt(idx, parent)
+                    idx = parent
+                } else {
+                    break
+                }
+            }
+        }
+
+        func heapPop() -> HeapEntry {
+            let top = heap[0]
+            let last = heap.removeLast()
+            if !heap.isEmpty {
+                heap[0] = last
+                var idx = 0
+                let count = heap.count
+                while true {
+                    let left = (idx << 1) + 1
+                    let right = left + 1
+                    var smallest = idx
+                    if left < count && HeapEntry.precedes(heap[left], heap[smallest]) {
+                        smallest = left
+                    }
+                    if right < count && HeapEntry.precedes(heap[right], heap[smallest]) {
+                        smallest = right
+                    }
+                    if smallest != idx {
+                        heap.swapAt(idx, smallest)
+                        idx = smallest
+                    } else {
+                        break
+                    }
+                }
+            }
+            return top
+        }
+
+        @inline(__always)
+        func enqueuePair(_ leftIdx: Int, _ rightIdx: Int) {
+            let idA = ids[leftIdx]
+            let idB = ids[rightIdx]
+            guard idA >= 0, idB >= 0 else { return }
+            let key = (UInt64(UInt32(idA)) << 32) | UInt64(UInt32(idB))
+            if let merge = bpeMerges[key] {
+                heapPush(HeapEntry(
+                    rank: merge.rank,
+                    leftIndex: leftIdx,
+                    leftID: idA,
+                    rightID: idB,
+                    mergedID: Int(merge.mergedID)
+                ))
+            }
+        }
+
+        for i in 0 ..< (n - 1) {
+            enqueuePair(i, i + 1)
+        }
+
+        while !heap.isEmpty {
+            let entry = heapPop()
+            let i = entry.leftIndex
+            guard alive[i] else { continue }
+            let j = next[i]
+            guard j != -1, alive[j], ids[i] == entry.leftID, ids[j] == entry.rightID else { continue }
+            ids[i] = entry.mergedID
+            alive[j] = false
+            let nj = next[j]
+            next[i] = nj
+            if nj != -1 {
+                prev[nj] = i
+            }
+            let pi = prev[i]
+            if pi != -1 {
+                enqueuePair(pi, i)
+            }
+            if nj != -1 {
+                enqueuePair(i, nj)
+            }
+        }
+
+        var result: [Int] = []
+        result.reserveCapacity(n)
+        var cur = 0
+        while cur != -1 {
+            if alive[cur] {
+                result.append(ids[cur])
+            }
+            cur = next[cur]
+        }
+        return result
     }
 }
 
@@ -1141,6 +1436,16 @@ public actor HybridLocalEmbeddingEngine: EmbeddingEngine {
             }
         }
 
+        let hasMediaParts = item.parts.contains {
+            if case .media = $0 { return true }
+            return false
+        }
+        let mediaPlaceholderIDs: Set<Int> = [
+            descriptor.imageTokenID,
+            descriptor.videoTokenID,
+            descriptor.audioTokenID,
+        ]
+
         if !promptPrefix.isEmpty && !item.hasNonWhitespaceText {
             didPrependPrompt = true
             tokenIDs.append(contentsOf: pieceTokenizer.encode(promptPrefix))
@@ -1160,6 +1465,12 @@ public actor HybridLocalEmbeddingEngine: EmbeddingEngine {
                 }
                 if !formatted.isEmpty {
                     let encodedPieces = pieceTokenizer.encode(formatted)
+                    if hasMediaParts && encodedPieces.contains(where: mediaPlaceholderIDs.contains) {
+                        throw EmbeddingValidationError.invalidInput(
+                            statusCode: 400,
+                            detail: "input[\(itemIndex)]: text next to media must not contain placeholder tokens"
+                        )
+                    }
                     tokenIDs.append(contentsOf: encodedPieces)
                 }
 
@@ -1284,37 +1595,49 @@ public actor MLXSwiftLMEmbeddingGemma2Engine: EmbeddingEngine {
     public nonisolated let supportedDimensions: [Int] = Matryoshka.gemma2Dimensions
 
     public nonisolated let descriptor: NativeMLXEmbeddingGemma2.CheckpointDescriptor
+    public nonisolated let aneTextSequenceBuckets: [Int]
+    public nonisolated let aneVisionTokenBuckets: [Int]
     public nonisolated var availablePromptNames: [String] { descriptor.availablePromptNames }
     public nonisolated var defaultPromptName: String? { descriptor.defaultPromptName }
+
+    private nonisolated var runsFullANE: Bool {
+        computeOptions.textBackbone != .mlxGPU
+    }
+
     public nonisolated var supportedModalities: [String] {
+        guard runsFullANE else {
+            return descriptor.supportedModalities
+        }
         var mods = ["text"]
-        if descriptor.hasVision && hasCompiledANEVision {
+        if descriptor.hasVision && hasANEVisionBundle {
             mods.append("image")
             if descriptor.hasVideo {
                 mods.append("video")
             }
         }
-        if descriptor.hasAudio && hasCompiledANEAudio {
+        if descriptor.hasAudio && hasANEAudioBundle {
             mods.append("audio")
         }
         return mods
     }
 
     public nonisolated var effectiveMaxInputTokens: Int {
-        min(descriptor.maxInputTokens, ANECoreMLRuntime.supportedTextSequenceBuckets.max() ?? 1_024)
+        guard runsFullANE else { return descriptor.maxInputTokens }
+        return min(descriptor.maxInputTokens, aneTextSequenceBuckets.max() ?? 1_024)
     }
 
     private nonisolated var effectiveVideoMaxFrames: Int {
+        guard runsFullANE else { return descriptor.videoMaxFrames }
         let perFrame = max(1, descriptor.videoMaxSoftTokens + 2)
         let budget = max(1, (effectiveMaxInputTokens - 64) / perFrame)
         return min(descriptor.videoMaxFrames, budget)
     }
 
     private nonisolated var effectiveMaxWindowSeconds: Double {
+        guard runsFullANE else { return descriptor.maxWindowSeconds }
         guard descriptor.videoFPS > 0 else { return Double(effectiveVideoMaxFrames) }
         return min(descriptor.maxWindowSeconds, Double(effectiveVideoMaxFrames) / descriptor.videoFPS)
     }
-    public nonisolated var supportedModalities: [String] { descriptor.supportedModalities }
 
     private nonisolated let hasANEVisionBundle: Bool
     private nonisolated let hasANEAudioBundle: Bool
@@ -1341,6 +1664,8 @@ public actor MLXSwiftLMEmbeddingGemma2Engine: EmbeddingEngine {
         self.hasANEVisionBundle = ANETowerInspector.locateBundle(for: .visionEncoder, in: checkpointURL) != nil
         self.hasANEAudioBundle = ANETowerInspector.locateBundle(for: .audioEncoder, in: checkpointURL) != nil
         self.hasANETextBundle = ANETowerInspector.locateBundle(for: .textBackbone, in: checkpointURL) != nil
+        self.aneTextSequenceBuckets = ANETowerInspector.textSequenceBuckets(in: checkpointURL)
+        self.aneVisionTokenBuckets = ANETowerInspector.visionTokenBuckets(in: checkpointURL)
         self.descriptor = (try? NativeMLXEmbeddingGemma2.CheckpointDescriptor.load(from: checkpointURL))
             ?? Self.fallbackDescriptor
     }
@@ -1358,6 +1683,8 @@ public actor MLXSwiftLMEmbeddingGemma2Engine: EmbeddingEngine {
         self.hasANEVisionBundle = ANETowerInspector.locateBundle(for: .visionEncoder, in: modelDirectory) != nil
         self.hasANEAudioBundle = ANETowerInspector.locateBundle(for: .audioEncoder, in: modelDirectory) != nil
         self.hasANETextBundle = ANETowerInspector.locateBundle(for: .textBackbone, in: modelDirectory) != nil
+        self.aneTextSequenceBuckets = ANETowerInspector.textSequenceBuckets(in: modelDirectory)
+        self.aneVisionTokenBuckets = ANETowerInspector.visionTokenBuckets(in: modelDirectory)
         self.descriptor = (try? NativeMLXEmbeddingGemma2.CheckpointDescriptor.load(from: modelDirectory))
             ?? Self.fallbackDescriptor
         self.cachedEmbedder = try await MLXVLM.EmbeddingGemma2Embedding(
@@ -1465,7 +1792,10 @@ public actor MLXSwiftLMEmbeddingGemma2Engine: EmbeddingEngine {
         let combinedText: String
         let windowedVideoURL: URL?
         let windowOptions: VideoWindowOptions?
+        let windowedAudioURL: URL?
+        let audioWindowOptions: AudioWindowOptions?
         let hasCompanionAudio: Bool
+        let hasImage: Bool
     }
 
     nonisolated private static func buildVLMInput(
@@ -1553,6 +1883,14 @@ public actor MLXSwiftLMEmbeddingGemma2Engine: EmbeddingEngine {
             }
         }
 
+        let wantsFullANE = computeOptions.textBackbone != .mlxGPU
+        let wantsANEVision = computeOptions.visionEncoder != .mlxGPU && hasANEVisionBundle
+        let wantsANEAudio = computeOptions.audioEncoder != .mlxGPU && hasANEAudioBundle
+        let useHybridANE = !wantsFullANE && (wantsANEVision || wantsANEAudio)
+        let allowedVisionTokens: [Int] = (wantsFullANE || wantsANEVision)
+            ? aneVisionTokenBuckets
+            : EmbeddingRequestLimits.gemma2VisionTokens
+
         // Validate and prepare every item upfront before executing compute.
         var preparedItems: [PreparedItem] = []
         preparedItems.reserveCapacity(inputs.count)
@@ -1563,20 +1901,45 @@ public actor MLXSwiftLMEmbeddingGemma2Engine: EmbeddingEngine {
                     detail: "input[\(idx)]: embedding item content cannot be empty"
                 )
             }
+            if let vt = item.visionTokens {
+                guard !allowedVisionTokens.isEmpty && allowedVisionTokens.contains(vt) else {
+                    throw EmbeddingValidationError.unsupportedVisionTokens(
+                        requested: vt,
+                        supported: allowedVisionTokens
+                    )
+                }
+            }
             let winOpts = try item.resolvedVideoWindows(itemIndex: idx)
             if let winOpts {
-                guard descriptor.hasVideo else {
+                guard supportedModalities.contains("video") else {
                     throw EmbeddingValidationError.unsupportedModality(
                         itemIndex: idx,
                         modality: "video",
-                        supported: descriptor.supportedModalities
+                        supported: supportedModalities
                     )
                 }
-                if let secs = winOpts.seconds, secs > descriptor.maxWindowSeconds {
+                if let secs = winOpts.seconds, secs > effectiveMaxWindowSeconds {
                     throw EmbeddingValidationError.videoWindowsExceedMaxSeconds(
                         itemIndex: idx,
                         requested: secs,
-                        maxSeconds: descriptor.maxWindowSeconds
+                        maxSeconds: effectiveMaxWindowSeconds
+                    )
+                }
+            }
+            let audioWinOpts = try item.resolvedAudioWindows(itemIndex: idx)
+            if let audioWinOpts {
+                guard supportedModalities.contains("audio") else {
+                    throw EmbeddingValidationError.unsupportedModality(
+                        itemIndex: idx,
+                        modality: "audio",
+                        supported: supportedModalities
+                    )
+                }
+                if let secs = audioWinOpts.seconds, secs > ArtifactProcessor.audioWindowSeconds {
+                    throw EmbeddingValidationError.audioWindowsExceedMaxSeconds(
+                        itemIndex: idx,
+                        requested: secs,
+                        maxSeconds: ArtifactProcessor.audioWindowSeconds
                     )
                 }
             }
@@ -1584,7 +1947,9 @@ public actor MLXSwiftLMEmbeddingGemma2Engine: EmbeddingEngine {
 
             var resolvedParts: [ResolvedPart] = []
             var windowedVideoURL: URL?
+            var windowedAudioURL: URL?
             var hasCompanionAudio = false
+            var hasImage = false
             var hasMedia = false
             var combinedText = ""
 
@@ -1594,11 +1959,11 @@ public actor MLXSwiftLMEmbeddingGemma2Engine: EmbeddingEngine {
                     resolvedParts.append(.text(s))
                     combinedText += s
                 case let .media(kind, mimeType, data, url, windowSampling):
-                    guard descriptor.supportedModalities.contains(kind.rawValue) else {
+                    guard supportedModalities.contains(kind.rawValue) else {
                         throw EmbeddingValidationError.unsupportedModality(
                             itemIndex: idx,
                             modality: kind.rawValue,
-                            supported: descriptor.supportedModalities
+                            supported: supportedModalities
                         )
                     }
                     hasMedia = true
@@ -1619,6 +1984,7 @@ public actor MLXSwiftLMEmbeddingGemma2Engine: EmbeddingEngine {
                     switch kind {
                     case .image:
                         resolvedParts.append(.image(resolvedURL))
+                        hasImage = true
                     case .video:
                         resolvedParts.append(.video(resolvedURL))
                         if (winOpts != nil || windowSampling != .off) && windowedVideoURL == nil {
@@ -1627,6 +1993,9 @@ public actor MLXSwiftLMEmbeddingGemma2Engine: EmbeddingEngine {
                     case .audio:
                         resolvedParts.append(.audio(resolvedURL))
                         hasCompanionAudio = true
+                        if audioWinOpts != nil && windowedAudioURL == nil {
+                            windowedAudioURL = resolvedURL
+                        }
                     default:
                         break
                     }
@@ -1660,7 +2029,10 @@ public actor MLXSwiftLMEmbeddingGemma2Engine: EmbeddingEngine {
                     combinedText: formattedText,
                     windowedVideoURL: windowedVideoURL,
                     windowOptions: winOpts,
-                    hasCompanionAudio: hasCompanionAudio
+                    windowedAudioURL: windowedAudioURL,
+                    audioWindowOptions: audioWinOpts,
+                    hasCompanionAudio: hasCompanionAudio,
+                    hasImage: hasImage
                 )
             )
         }
@@ -1668,11 +2040,6 @@ public actor MLXSwiftLMEmbeddingGemma2Engine: EmbeddingEngine {
         let tokenizer = try await resolvedTokenizer()
         let bosID = tokenizer.bosToken.flatMap({ tokenizer.convertTokenToId($0) }) ?? 2
         let eosID = tokenizer.eosTokenId ?? tokenizer.convertTokenToId("<eos>") ?? 1
-
-        let wantsFullANE = computeOptions.textBackbone != .mlxGPU
-        let wantsANEVision = computeOptions.visionEncoder != .mlxGPU && hasANEVisionBundle
-        let wantsANEAudio = computeOptions.audioEncoder != .mlxGPU && hasANEAudioBundle
-        let useHybridANE = !wantsFullANE && (wantsANEVision || wantsANEAudio)
 
         var outputs: [EmbeddedOutput?] = Array(repeating: nil, count: inputs.count)
 
@@ -1684,6 +2051,23 @@ public actor MLXSwiftLMEmbeddingGemma2Engine: EmbeddingEngine {
             }
             for prep in preparedItems {
                 try Task.checkCancellation()
+                if let audioURL = prep.windowedAudioURL, let audioWinOpts = prep.audioWindowOptions {
+                    let audioRes = try await embedAudioWindows(
+                        audioURL: audioURL,
+                        windowOptions: audioWinOpts,
+                        promptPrefix: prep.promptPrefix,
+                        dimensions: targetDim,
+                        itemIndex: prep.index,
+                        mode: .fullANE(tokenizer: tokenizer, bosID: bosID, eosID: eosID)
+                    )
+                    outputs[prep.index] = EmbeddedOutput(
+                        vector: audioRes.primary,
+                        windows: audioRes.windows,
+                        inputTokens: audioRes.tokens,
+                        promptName: prep.promptName
+                    )
+                    continue
+                }
                 let primaryRes = try await embedItemFullANE(
                     prep: prep,
                     tokenizer: tokenizer,
@@ -1774,6 +2158,30 @@ public actor MLXSwiftLMEmbeddingGemma2Engine: EmbeddingEngine {
 
             for prep in preparedItems where !prep.isTextOnly {
                 try Task.checkCancellation()
+                if let audioURL = prep.windowedAudioURL, let audioWinOpts = prep.audioWindowOptions {
+                    let audioRes = try await embedAudioWindows(
+                        audioURL: audioURL,
+                        windowOptions: audioWinOpts,
+                        promptPrefix: prep.promptPrefix,
+                        dimensions: targetDim,
+                        itemIndex: prep.index,
+                        mode: .hybridANE(
+                            model: hybridModel,
+                            tokenizer: tokenizer,
+                            bosID: bosID,
+                            eosID: eosID,
+                            wantsANEVision: wantsANEVision,
+                            wantsANEAudio: wantsANEAudio
+                        )
+                    )
+                    outputs[prep.index] = EmbeddedOutput(
+                        vector: audioRes.primary,
+                        windows: audioRes.windows,
+                        inputTokens: audioRes.tokens,
+                        promptName: prep.promptName
+                    )
+                    continue
+                }
                 let primaryRes = try await embedMediaItemHybrid(
                     prep: prep,
                     model: hybridModel,
@@ -1856,19 +2264,54 @@ public actor MLXSwiftLMEmbeddingGemma2Engine: EmbeddingEngine {
 
         for prep in preparedItems where !prep.isTextOnly {
             try Task.checkCancellation()
-            let vlmInput = Self.buildVLMInput(parts: prep.resolvedParts, promptPrefix: prep.promptPrefix)
-            let primary: [Float]
-            do {
-                primary = try await embedder.embed(vlmInput, task: .none, dimensions: targetDim)
-            } catch let vlmError as MLXVLM.EmbeddingGemma2Embedding.Error {
-                throw Self.mapVLMError(vlmError, itemIndex: prep.index)
-            }
-            let primaryTokens = await estimateItemTokenCount(prep: prep, tokenizer: tokenizer)
-            if prep.item.usesExplicitPromptName && primaryTokens > descriptor.maxInputTokens {
-                throw EmbeddingValidationError.invalidInput(
-                    statusCode: 400,
-                    detail: "input[\(prep.index)]: expanded input has \(primaryTokens) tokens; limit is \(descriptor.maxInputTokens)"
+            if let audioURL = prep.windowedAudioURL, let audioWinOpts = prep.audioWindowOptions {
+                let audioRes = try await embedAudioWindows(
+                    audioURL: audioURL,
+                    windowOptions: audioWinOpts,
+                    promptPrefix: prep.promptPrefix,
+                    dimensions: targetDim,
+                    itemIndex: prep.index,
+                    mode: .mlxGPU(embedder: embedder, tokenizer: tokenizer)
                 )
+                outputs[prep.index] = EmbeddedOutput(
+                    vector: audioRes.primary,
+                    windows: audioRes.windows,
+                    inputTokens: audioRes.tokens,
+                    promptName: prep.promptName
+                )
+                continue
+            }
+
+            let primary: [Float]
+            let primaryTokens: Int
+            if prep.hasImage, prep.item.visionTokens != nil {
+                let gpuModel = try await resolvedHybridModel(excludingVision: false, excludingAudio: false)
+                let res = try await embedMediaItemHybrid(
+                    prep: prep,
+                    model: gpuModel,
+                    tokenizer: tokenizer,
+                    bosID: bosID,
+                    eosID: eosID,
+                    wantsANEVision: false,
+                    wantsANEAudio: false,
+                    dimensions: targetDim
+                )
+                primary = res.vector
+                primaryTokens = res.tokens
+            } else {
+                let vlmInput = Self.buildVLMInput(parts: prep.resolvedParts, promptPrefix: prep.promptPrefix)
+                do {
+                    primary = try await embedder.embed(vlmInput, task: .none, dimensions: targetDim)
+                } catch let vlmError as MLXVLM.EmbeddingGemma2Embedding.Error {
+                    throw Self.mapVLMError(vlmError, itemIndex: prep.index)
+                }
+                primaryTokens = await estimateItemTokenCount(prep: prep, tokenizer: tokenizer)
+                if prep.item.usesExplicitPromptName && primaryTokens > descriptor.maxInputTokens {
+                    throw EmbeddingValidationError.invalidInput(
+                        statusCode: 400,
+                        detail: "input[\(prep.index)]: expanded input has \(primaryTokens) tokens; limit is \(descriptor.maxInputTokens)"
+                    )
+                }
             }
 
             var windowVectors: [VideoWindowEmbeddingResult] = []
@@ -1962,7 +2405,17 @@ public actor MLXSwiftLMEmbeddingGemma2Engine: EmbeddingEngine {
 
             case .image(let imageURL):
                 flushText()
-                guard let imgPrep = ANECoreMLRuntime.prepareImagePixels(from: imageURL, forVideoBudget: false) else {
+                let imgPrepOpt: (pixels: [Float], height: Int, width: Int)? = wantsANEVision
+                    ? ANECoreMLRuntime.prepareImagePixels(
+                        from: imageURL,
+                        forVideoBudget: false,
+                        visionTokens: prep.item.visionTokens
+                    )
+                    : ANECoreMLRuntime.prepareAspectPreservingImagePixels(
+                        from: imageURL,
+                        maxSoftTokens: prep.item.visionTokens ?? descriptor.imageMaxSoftTokens
+                    )
+                guard let imgPrep = imgPrepOpt else {
                     throw EmbeddingValidationError.invalidInput(
                         statusCode: 400,
                         detail: "input[\(prep.index)]: failed to decode image"
@@ -2009,7 +2462,7 @@ public actor MLXSwiftLMEmbeddingGemma2Engine: EmbeddingEngine {
                     duration: metadata.duration,
                     nativeFPS: metadata.nativeFPS,
                     fps: descriptor.videoFPS,
-                    maxFrames: descriptor.videoMaxFrames
+                    maxFrames: effectiveVideoMaxFrames
                 )
                 let decoded = try await ArtifactProcessor.decodeVideoFrames(
                     for: videoURL,
@@ -2024,7 +2477,13 @@ public actor MLXSwiftLMEmbeddingGemma2Engine: EmbeddingEngine {
                 }
                 var frameTokensBlock: [Int] = []
                 for frame in decoded {
-                    guard let framePrep = ANECoreMLRuntime.prepareImagePixels(from: frame.image, forVideoBudget: true) else {
+                    let framePrepOpt: (pixels: [Float], height: Int, width: Int)? = wantsANEVision
+                        ? ANECoreMLRuntime.prepareImagePixels(from: frame.image, forVideoBudget: true)
+                        : ANECoreMLRuntime.prepareAspectPreservingImagePixels(
+                            from: frame.image,
+                            maxSoftTokens: descriptor.videoMaxSoftTokens
+                        )
+                    guard let framePrep = framePrepOpt else {
                         continue
                     }
                     let softArray: MLXArray
@@ -2153,6 +2612,12 @@ public actor MLXSwiftLMEmbeddingGemma2Engine: EmbeddingEngine {
         var tokenIDs: [Int] = [bosID]
         var softTokens: [Float] = []
         var didPrependPrompt = false
+        let mediaPlaceholderIDs: Set<Int> = [
+            descriptor.imageTokenID,
+            descriptor.videoTokenID,
+            descriptor.audioTokenID,
+        ]
+        let hasMedia = !prep.isTextOnly
 
         if !prep.promptPrefix.isEmpty && !prep.item.hasNonWhitespaceText {
             didPrependPrompt = true
@@ -2172,7 +2637,14 @@ public actor MLXSwiftLMEmbeddingGemma2Engine: EmbeddingEngine {
                     formatted = rawText
                 }
                 if !formatted.isEmpty {
-                    tokenIDs.append(contentsOf: tokenizer.encode(text: formatted, addSpecialTokens: false))
+                    let encodedText = tokenizer.encode(text: formatted, addSpecialTokens: false)
+                    if hasMedia && encodedText.contains(where: mediaPlaceholderIDs.contains) {
+                        throw EmbeddingValidationError.invalidInput(
+                            statusCode: 400,
+                            detail: "input[\(prep.index)]: text next to media must not contain placeholder tokens"
+                        )
+                    }
+                    tokenIDs.append(contentsOf: encodedText)
                 }
 
             case .image(let imageURL):
@@ -2226,7 +2698,7 @@ public actor MLXSwiftLMEmbeddingGemma2Engine: EmbeddingEngine {
                     duration: metadata.duration,
                     nativeFPS: metadata.nativeFPS,
                     fps: descriptor.videoFPS,
-                    maxFrames: descriptor.videoMaxFrames
+                    maxFrames: effectiveVideoMaxFrames
                 )
                 let decoded = try await ArtifactProcessor.decodeVideoFrames(
                     for: videoURL,
@@ -2260,10 +2732,10 @@ public actor MLXSwiftLMEmbeddingGemma2Engine: EmbeddingEngine {
             }
         }
         tokenIDs.append(eosID)
-        if prep.item.usesExplicitPromptName && tokenIDs.count > descriptor.maxInputTokens {
+        if tokenIDs.count > effectiveMaxInputTokens {
             throw EmbeddingValidationError.invalidInput(
                 statusCode: 400,
-                detail: "input[\(prep.index)]: expanded input has \(tokenIDs.count) tokens; limit is \(descriptor.maxInputTokens)"
+                detail: "input[\(prep.index)]: expanded input has \(tokenIDs.count) tokens; limit is \(effectiveMaxInputTokens)"
             )
         }
         guard let vec = try await aneRuntime.encodeTextAndFuse(
@@ -2280,6 +2752,216 @@ public actor MLXSwiftLMEmbeddingGemma2Engine: EmbeddingEngine {
         return (vec, tokenIDs.count)
     }
 
+    private func embedAudioWindows(
+        audioURL: URL,
+        windowOptions: AudioWindowOptions,
+        promptPrefix: String,
+        dimensions: Int,
+        itemIndex: Int,
+        mode: WindowExecutionMode
+    ) async throws -> (primary: [Float], windows: [VideoWindowEmbeddingResult], tokens: Int) {
+        let pcm = try await ArtifactProcessor.decodeMonoPCM(for: audioURL)
+        guard !pcm.isEmpty else {
+            throw EmbeddingValidationError.invalidInput(
+                statusCode: 400,
+                detail: "input[\(itemIndex)]: audio payload could not be decoded to PCM"
+            )
+        }
+        let sr = Double(ArtifactProcessor.audioSampleRate)
+        let duration = Double(pcm.count) / sr
+        let winSeconds = windowOptions.seconds ?? ArtifactProcessor.audioWindowSeconds
+        let ranges = WindowPlanner.consecutiveRanges(
+            duration: duration,
+            windowSeconds: winSeconds,
+            strideSeconds: windowOptions.stride
+        )
+        if ranges.count > EmbeddingRequestLimits.maxAudioWindows {
+            throw EmbeddingValidationError.audioWindowsExceedMaxCount(
+                itemIndex: itemIndex,
+                count: ranges.count,
+                maxWindows: EmbeddingRequestLimits.maxAudioWindows
+            )
+        }
+
+        func embedSlice(_ slice: [Float]) async throws -> (vector: [Float], tokens: Int) {
+            switch mode {
+            case let .fullANE(tokenizer, bosID, eosID):
+                guard let mel = ANECoreMLRuntime.computeAudioLogMel(pcmSamples: slice, padToSSCPStride: true),
+                      let encoded = try await aneRuntime.encodeAudio(
+                          melFeatures: mel.features,
+                          frameCount: mel.frameCount,
+                          unit: computeOptions.audioEncoder
+                      )
+                else {
+                    throw EmbeddingEngineError.runtimeUnavailable(
+                        "AudioANE.mlmodelc execution unavailable for audio window."
+                    )
+                }
+                var tokenIDs = [bosID]
+                if !promptPrefix.isEmpty {
+                    tokenIDs.append(contentsOf: tokenizer.encode(text: promptPrefix, addSpecialTokens: false))
+                }
+                tokenIDs.append(descriptor.boaTokenID)
+                tokenIDs.append(contentsOf: repeatElement(descriptor.audioTokenID, count: encoded.tokenCount))
+                tokenIDs.append(descriptor.eoaTokenID)
+                tokenIDs.append(eosID)
+                if tokenIDs.count > effectiveMaxInputTokens {
+                    throw EmbeddingValidationError.invalidInput(
+                        statusCode: 400,
+                        detail: "input[\(itemIndex)]: expanded audio window has \(tokenIDs.count) tokens; ANE limit is \(effectiveMaxInputTokens)"
+                    )
+                }
+                guard let vec = try await aneRuntime.encodeTextAndFuse(
+                    tokenIDs: tokenIDs,
+                    softTokens: encoded.softTokens,
+                    softTokenIDs: [descriptor.imageTokenID, descriptor.videoTokenID, descriptor.audioTokenID],
+                    unit: computeOptions.textBackbone,
+                    dimensions: dimensions
+                ) else {
+                    throw EmbeddingEngineError.runtimeUnavailable(
+                        "TextANE.mlmodelc execution unavailable for audio window."
+                    )
+                }
+                return (vec, tokenIDs.count)
+
+            case let .hybridANE(model, tokenizer, bosID, eosID, _, wantsANEAudio):
+                guard let mel = ANECoreMLRuntime.computeAudioLogMel(pcmSamples: slice, padToSSCPStride: true) else {
+                    throw EmbeddingValidationError.invalidInput(
+                        statusCode: 400,
+                        detail: "input[\(itemIndex)]: audio slice produced zero mel frames"
+                    )
+                }
+                let audioUnit: TowerComputeUnit = computeOptions.audioEncoder == .mlxGPU
+                    ? .cpuAndNeuralEngine
+                    : computeOptions.audioEncoder
+                let softArray: MLXArray
+                let tokenCount: Int
+                if wantsANEAudio,
+                   let encoded = try await aneRuntime.encodeAudio(
+                       melFeatures: mel.features,
+                       frameCount: mel.frameCount,
+                       unit: audioUnit
+                   ) {
+                    softArray = MLXArray(encoded.softTokens, [encoded.tokenCount, descriptor.hiddenSize])
+                    tokenCount = encoded.tokenCount
+                } else {
+                    let melArray = MLXArray(mel.features, [mel.frameCount, ANECoreMLRuntime.audioMelBins])
+                    guard let features = try model.audioFeatures(melArray) else {
+                        throw EmbeddingValidationError.unsupportedModality(
+                            itemIndex: itemIndex,
+                            modality: "audio",
+                            supported: supportedModalities
+                        )
+                    }
+                    try MLX.checkedEval(features)
+                    tokenCount = features.dim(1)
+                    softArray = features.reshaped(-1, features.dim(-1))
+                }
+                var tokenIDs = [bosID]
+                if !promptPrefix.isEmpty {
+                    tokenIDs.append(contentsOf: tokenizer.encode(text: promptPrefix, addSpecialTokens: false))
+                }
+                tokenIDs.append(descriptor.boaTokenID)
+                tokenIDs.append(contentsOf: repeatElement(descriptor.audioTokenID, count: tokenCount))
+                tokenIDs.append(descriptor.eoaTokenID)
+                tokenIDs.append(eosID)
+                let rawVector = model.embed(
+                    inputIds: MLXArray(tokenIDs.map(Int32.init), [1, tokenIDs.count]),
+                    attentionMask: nil,
+                    softTokens: softArray
+                )
+                let row = try Self.projectUnitRows(rawVector, dimension: dimensions)[0]
+                return (row, tokenIDs.count)
+
+            case let .mlxGPU(embedder, tokenizer):
+                let paddedSlice = ANECoreMLRuntime.padPCMForSSCP(slice) ?? slice
+                let wavData = ArtifactProcessor.encodeWAV16Mono(
+                    samples: paddedSlice,
+                    sampleRate: ArtifactProcessor.audioSampleRate
+                )
+                let tmpURL = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("heylook-audwin-\(UUID().uuidString).wav")
+                try wavData.write(to: tmpURL)
+                defer { try? FileManager.default.removeItem(at: tmpURL) }
+                var vlmParts: [MLXVLM.EmbeddingInput.Part] = []
+                if !promptPrefix.isEmpty {
+                    vlmParts.append(.text(promptPrefix))
+                }
+                vlmParts.append(.audio(.url(tmpURL)))
+                let vec: [Float]
+                do {
+                    vec = try await embedder.embed(
+                        MLXVLM.EmbeddingInput(vlmParts, title: nil),
+                        task: .none,
+                        dimensions: dimensions
+                    )
+                } catch let vlmError as MLXVLM.EmbeddingGemma2Embedding.Error {
+                    throw Self.mapVLMError(vlmError, itemIndex: itemIndex)
+                }
+                let promptTokens = promptPrefix.isEmpty
+                    ? 0
+                    : tokenizer.encode(text: promptPrefix, addSpecialTokens: false).count
+                let melFrames = ANECoreMLRuntime.audioMelFrameCount(
+                    forSampleCount: paddedSlice.count,
+                    padToSSCPStride: false
+                )
+                let audioTokens = ANECoreMLRuntime.audioTokenCount(forMelFrameCount: melFrames)
+                return (vec, 2 + promptTokens + 2 + audioTokens)
+            }
+        }
+
+        var windows: [VideoWindowEmbeddingResult] = []
+        windows.reserveCapacity(ranges.count)
+        var totalTokens = 0
+        for (lo, hi) in ranges {
+            try Task.checkCancellation()
+            let sIdx = max(0, Int((lo * sr).rounded()))
+            let eIdx = min(pcm.count, Int((min(hi, lo + ArtifactProcessor.audioWindowSeconds) * sr).rounded()))
+            guard eIdx > sIdx else { continue }
+            let slice = Array(pcm[sIdx..<eIdx])
+            let res = try await embedSlice(slice)
+            totalTokens += res.tokens
+            windows.append(
+                VideoWindowEmbeddingResult(
+                    start: (lo * 1000).rounded() / 1000,
+                    end: (hi * 1000).rounded() / 1000,
+                    frameTimes: [],
+                    vector: res.vector
+                )
+            )
+        }
+        guard !windows.isEmpty else {
+            throw EmbeddingValidationError.invalidInput(
+                statusCode: 400,
+                detail: "input[\(itemIndex)]: audio produced zero encodable windows"
+            )
+        }
+
+        let primary: [Float]
+        if duration <= ArtifactProcessor.audioWindowSeconds + 1e-6 {
+            if windows.count == 1 && abs(windows[0].start) < 1e-6 && abs(windows[0].end - duration) < 1e-2 {
+                primary = windows[0].vector
+            } else {
+                let fullRes = try await embedSlice(pcm)
+                totalTokens += fullRes.tokens
+                primary = fullRes.vector
+            }
+        } else {
+            var mean = [Float](repeating: 0, count: dimensions)
+            for win in windows {
+                for d in 0..<min(dimensions, win.vector.count) {
+                    mean[d] += win.vector[d]
+                }
+            }
+            let inv = 1.0 / Float(windows.count)
+            for d in 0..<dimensions {
+                mean[d] *= inv
+            }
+            primary = try Matryoshka.validatedProject(mean, dimensions: dimensions)
+        }
+        return (primary, windows, totalTokens)
+    }
+
     private func embedVideoWindows(
         videoURL: URL,
         windowOptions: VideoWindowOptions,
@@ -2291,7 +2973,9 @@ public actor MLXSwiftLMEmbeddingGemma2Engine: EmbeddingEngine {
         guard let metadata = try await ArtifactProcessor.inspectVideoMetadata(for: videoURL) else {
             return ([], 0)
         }
-        let windowSeconds = windowOptions.seconds ?? descriptor.maxWindowSeconds
+        let maxWinSecs = effectiveMaxWindowSeconds
+        let maxWinFrames = effectiveVideoMaxFrames
+        let windowSeconds = windowOptions.seconds ?? maxWinSecs
         let ranges = WindowPlanner.consecutiveRanges(
             duration: metadata.duration,
             windowSeconds: windowSeconds,
@@ -2324,7 +3008,7 @@ public actor MLXSwiftLMEmbeddingGemma2Engine: EmbeddingEngine {
                 hi: hi,
                 sampling: windowOptions.sampling,
                 fps: descriptor.videoFPS,
-                maxFrames: descriptor.videoMaxFrames
+                maxFrames: maxWinFrames
             )
             guard !decoded.isEmpty else { continue }
 
@@ -2374,7 +3058,7 @@ public actor MLXSwiftLMEmbeddingGemma2Engine: EmbeddingEngine {
                 let frameTokenBlock = decoded.reduce(0) { acc, frame in
                     let estPerFrame = min(
                         descriptor.videoMaxSoftTokens,
-                        max(1, Int((Double(frame.image.width * frame.image.height) / (28.0 * 28.0)).rounded()))
+                        max(1, Int((Double(frame.image.width * frame.image.height) / (48.0 * 48.0)).rounded()))
                     )
                     return acc + 2 + estPerFrame
                 }
@@ -2459,7 +3143,13 @@ public actor MLXSwiftLMEmbeddingGemma2Engine: EmbeddingEngine {
         var softTokenArrays: [MLXArray] = []
 
         for frame in frames {
-            guard let prep = ANECoreMLRuntime.prepareImagePixels(from: frame.image, forVideoBudget: true) else {
+            let prepOpt: (pixels: [Float], height: Int, width: Int)? = wantsANEVision
+                ? ANECoreMLRuntime.prepareImagePixels(from: frame.image, forVideoBudget: true)
+                : ANECoreMLRuntime.prepareAspectPreservingImagePixels(
+                    from: frame.image,
+                    maxSoftTokens: descriptor.videoMaxSoftTokens
+                )
+            guard let prep = prepOpt else {
                 continue
             }
             let softArray: MLXArray
@@ -2602,6 +3292,12 @@ public actor MLXSwiftLMEmbeddingGemma2Engine: EmbeddingEngine {
         }
 
         tokenIDs.append(eosID)
+        if tokenIDs.count > effectiveMaxInputTokens {
+            throw EmbeddingValidationError.invalidInput(
+                statusCode: 400,
+                detail: "expanded video window has \(tokenIDs.count) tokens; ANE limit is \(effectiveMaxInputTokens)"
+            )
+        }
         guard let vec = try await aneRuntime.encodeTextAndFuse(
             tokenIDs: tokenIDs,
             softTokens: softTokens.isEmpty ? nil : softTokens,
@@ -2734,29 +3430,6 @@ public actor MLXSwiftLMEmbeddingGemma2Engine: EmbeddingEngine {
                 status: 500,
                 detail: error.localizedDescription
             )
-        }
-    }
-
-    private static func mapTask(_ task: EmbeddingTask) -> MLXVLM.EmbeddingTask {
-        switch task {
-        case .query, .retrievalQuery: return .searchQuery
-        case .document, .retrievalDocument: return .document
-        case .questionAnswering: return .questionAnswering
-        case .factVerification: return .factChecking
-        case .sts: return .sentenceSimilarity
-        case .clustering: return .clustering
-        case .classification: return .classification
-        case .codeRetrieval: return .codeRetrieval
-        case .none: return .none
-        }
-    }
-
-    private static func ext(for kind: ArtifactKind) -> String {
-        switch kind {
-        case .image: return "jpg"
-        case .video: return "mp4"
-        case .audio: return "wav"
-        default: return "dat"
         }
     }
 }

@@ -1479,7 +1479,7 @@ public actor WorkbenchService: WorkbenchBackend {
         let computeOptions: ModelComputeOptions
         if desc.provider == .coreai || desc.computePlacement.value == .ane {
             computeOptions = .allNeuralEngine
-        } else if desc.computePlacement.value.runsOnNeuralEngineLane {
+        } else if desc.computePlacement.value == .hybridANEGPU {
             computeOptions = .hybridANETowers
         } else {
             computeOptions = .allMLXGPU
@@ -1492,7 +1492,7 @@ public actor WorkbenchService: WorkbenchBackend {
         return (engine, usesGPU)
     }
 
-    /// Tiny 4x3 solid-gray PNG for warming the CoreML Vision ANE tower (`[672, 960]` landscape bucket).
+    /// Tiny 4x3 solid-gray PNG for warming the CoreML Vision ANE tower (`[480, 672]` compact landscape bucket).
     private static func makeWarmupVisionPNG() -> Data? {
         Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAIAAAA7ljmRAAAAE0lEQVR4nGNsaGhggAEmOAudAwA4HAGG+0Sg8wAAAABJRU5ErkJggg==")
     }

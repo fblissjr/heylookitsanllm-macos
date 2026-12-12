@@ -478,10 +478,6 @@ public final class EmbeddingsStudioController {
         }
     }
 
-    public var isActiveEmbeddingEngineSynthetic: Bool {
-        false
-    }
-
     // MARK: - Engine Setup & Shutdown
 
     public func syncEmbeddingEngineToRouter() async {
@@ -618,12 +614,6 @@ public final class EmbeddingsStudioController {
     }
 
     public func startIndexing(_ urls: [URL], persistFolders: Bool = true) {
-        guard !isActiveEmbeddingEngineSynthetic else {
-            let msg = "Cannot index media without a real embedding checkpoint at '\(checkpointPath)' (or switch Engine to Remote Server)."
-            embeddingStatusMessage = msg
-            onStatusMessage(msg)
-            return
-        }
         indexTask?.cancel()
         if persistFolders {
             for url in urls {
@@ -691,12 +681,6 @@ public final class EmbeddingsStudioController {
     public func seedSampleCorpusIfNeeded() async {
         setupEmbeddingCoordinator()
         await syncEmbeddingEngineToRouter()
-        guard !isActiveEmbeddingEngineSynthetic else {
-            let msg = "Sample corpus indexing requires a real EmbeddingGemma 2 checkpoint at '\(checkpointPath)' (or an active Heylook embedding server)."
-            embeddingStatusMessage = msg
-            onStatusMessage(msg)
-            return
-        }
         guard ((try? vectorStore.stats().artifactCount) ?? 0) == 0 else {
             refreshEmbeddingCounts()
             return
@@ -790,12 +774,6 @@ public final class EmbeddingsStudioController {
             selectedHit = nil
             return
         }
-        guard !isActiveEmbeddingEngineSynthetic else {
-            searchHits = []
-            selectedHit = nil
-            embeddingStatusMessage = "Load an EmbeddingGemma 2 checkpoint at '\(checkpointPath)' (or switch Engine to Remote Server) to search."
-            return
-        }
 
         isEmbeddingBusy = true
         embeddingStatusMessage = "Searching (\(selectedDimension)d)…"
@@ -880,7 +858,7 @@ public final class EmbeddingsStudioController {
         if selectedBackend == .heylook, let remoteURL = URL(string: embeddingServerURLString) {
             let remote = RemoteWorkbenchBackend(baseURL: remoteURL)
             let remoteModels = await remote.listPublicModels()
-            for row in remoteModels where row.capabilities.contains("embeddings") || row.engine.embedding != nil {
+            for row in remoteModels where row.capabilities.contains("embedding") || row.capabilities.contains("embeddings") || row.engine.embedding != nil {
                 guard seen.insert(row.id).inserted else { continue }
                 let facts = row.engine.embedding ?? EngineEmbeddingFacts(
                     modalities: row.modalities,
@@ -902,7 +880,7 @@ public final class EmbeddingsStudioController {
         } else {
             let localPublicRows = await router.service.listPublicModels()
             let scheduled = await router.scheduler.listModels()
-            for row in localPublicRows where row.capabilities.contains("embeddings") || row.engine.embedding != nil {
+            for row in localPublicRows where row.capabilities.contains("embedding") || row.capabilities.contains("embeddings") || row.engine.embedding != nil {
                 guard seen.insert(row.id).inserted else { continue }
                 let desc = scheduled.first(where: { $0.modelID == row.id })
                 let facts = row.engine.embedding ?? EngineEmbeddingFacts(
@@ -924,10 +902,10 @@ public final class EmbeddingsStudioController {
             }
 
             let dir = URL(fileURLWithPath: (checkpointPath as NSString).expandingTildeInPath)
-            if !isActiveEmbeddingEngineSynthetic,
-               !seen.contains(activeEmbeddingEngine.modelID),
+            if !seen.contains(activeEmbeddingEngine.modelID),
                let desc = try? NativeMLXEmbeddingGemma2.CheckpointDescriptor.load(from: dir) {
-                let facts = EmbeddingModelFacts.fromCheckpoint(desc, computePlacement: modelComputeOptions.preset.label)
+                let placement = modelComputeOptions.textBackbone != .mlxGPU ? "ane" : modelComputeOptions.preset.label
+                let facts = EmbeddingModelFacts.fromCheckpoint(desc, computePlacement: placement, modelPath: dir)
                 entries.append(
                     EmbeddingModelCatalogEntry(
                         id: activeEmbeddingEngine.modelID,
@@ -1365,13 +1343,6 @@ public final class EmbeddingsStudioController {
     }
 
     public func runCompareMatrix() async {
-        if selectedBackend == .nativeMLX && isActiveEmbeddingEngineSynthetic {
-            compareMatrixScores = []
-            let msg = "Compare requires a real EmbeddingGemma 2 checkpoint at '\(checkpointPath)' (or Remote Server)."
-            embeddingStatusMessage = msg
-            onStatusMessage(msg)
-            return
-        }
         if let validationError = validateCompareItemsForLimits() {
             comparePreflightError = validationError
             embeddingStatusMessage = validationError
@@ -1680,12 +1651,6 @@ public final class EmbeddingsStudioController {
     }
 
     public func runMultimodalEmbeddingLab() async {
-        if selectedBackend == .nativeMLX && isActiveEmbeddingEngineSynthetic {
-            let msg = "Embedding Lab requires a real EmbeddingGemma 2 checkpoint at '\(checkpointPath)' (or Remote Server)."
-            embeddingStatusMessage = msg
-            onStatusMessage(msg)
-            return
-        }
         guard !labSet.cases.isEmpty else {
             onStatusMessage("Load or import a multimodal benchmark set first.")
             return

@@ -16,7 +16,9 @@ import argparse
 import json
 import math
 import os
+import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Sequence
 
@@ -29,7 +31,7 @@ VISION_RESOLUTION_BUCKETS: list[tuple[int, int]] = [
     (768, 768),
 ]
 
-TEXT_SEQUENCE_BUCKETS: list[int] = [512]
+TEXT_SEQUENCE_BUCKETS: list[int] = [128, 256, 512, 1024, 2048]
 FP16_SAFE_RMS_PRESCALE: float = 0.0625  # 1/16: keeps (x * alpha)^2 < 65,504 for |x| <= 4,096
 
 
@@ -291,7 +293,13 @@ def export_vision_tower(checkpoint_dir: Path, state: dict, out_dir: Path, compil
     return pkg_path
 
 
-def export_text_backbone(checkpoint_dir: Path, state: dict, out_dir: Path, compile_modelc: bool) -> Path:
+def export_text_backbone(
+    checkpoint_dir: Path,
+    state: dict,
+    out_dir: Path,
+    compile_modelc: bool,
+    buckets: Sequence[int] | None = None,
+) -> Path:
     import coremltools as ct
     import torch
     import torch.nn as nn
@@ -301,19 +309,20 @@ def export_text_backbone(checkpoint_dir: Path, state: dict, out_dir: Path, compi
     hidden_size = int(tcfg.get("hidden_size", 512))
     num_layers = int(tcfg.get("num_hidden_layers", 24))
     num_heads = int(tcfg.get("num_attention_heads", 4))
-    default_kv_heads = int(tcfg.get("num_key_value_heads", 2))
-    default_head_dim = int(tcfg.get("head_dim", 256))
     intermediate_size = int(tcfg.get("intermediate_size", 2048))
     ple_size = int(tcfg.get("hidden_size_per_layer_input", 512))
     embedding_dim = int(tcfg.get("embedding_dim", 768))
     eps = float(tcfg.get("rms_norm_eps", 1e-6))
     sliding_window = int(tcfg.get("sliding_window", 512))
     layer_types = tcfg.get("layer_types", ["sliding_attention"] * num_layers)
-    per_layer_cfg = tcfg.get("per_layer_config", {})
     rope_params = tcfg.get("rope_parameters", {})
 
+    sorted_buckets = sorted({int(b) for b in (buckets or TEXT_SEQUENCE_BUCKETS) if int(b) > 0})
+    if not sorted_buckets:
+        raise ValueError("buckets must contain at least one positive sequence length")
+    default_bucket = 512 if 512 in sorted_buckets else sorted_buckets[0]
+
     ANESafeRMSNorm = make_ane_safe_rms_norm_cls(torch, nn)
-    max_seq = max(TEXT_SEQUENCE_BUCKETS)
 
     # Save embed_tokens.weight as a compact float16 binary lookup table for O(L) CPU token gather
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -321,184 +330,232 @@ def export_text_backbone(checkpoint_dir: Path, state: dict, out_dir: Path, compi
     tok_bin_path = out_dir / "embed_tokens_fp16.bin"
     tok_bin_path.write_bytes(embed_tok_w.numpy().tobytes())
 
-    class TextLayer(nn.Module):
-        def __init__(self, idx: int):
-            super().__init__()
-            ltype = layer_types[idx]
-            lp = f"language_model.layers.{idx}"
-            sp = f"layers.{idx}"
-            q_w = get_tensor(state, f"{lp}.self_attn.q_proj.weight", f"{sp}.self_attn.q_proj.weight")
-            k_w = get_tensor(state, f"{lp}.self_attn.k_proj.weight", f"{sp}.self_attn.k_proj.weight")
-            self.num_heads = num_heads
-            self.head_dim = int(q_w.shape[0] // self.num_heads)
-            self.kv_heads = int(k_w.shape[0] // self.head_dim)
-            self.kv_repeats = self.num_heads // self.kv_heads
-            self.is_global = (ltype == "full_attention")
-            rope_base = float(rope_params.get(ltype, {}).get("rope_theta", 1000000.0 if self.is_global else 10000.0))
-
-            cos_1d, sin_1d = precompute_1d_rope(torch, max_seq=max_seq, head_dim=self.head_dim, base=rope_base)
-            self.register_buffer("rope_cos", cos_1d.view(1, 1, max_seq, self.head_dim))
-            self.register_buffer("rope_sin", sin_1d.view(1, 1, max_seq, self.head_dim))
-
-            self.input_layernorm = ANESafeRMSNorm(hidden_size, eps=eps)
-            self.q_proj = nn.Linear(hidden_size, self.num_heads * self.head_dim, bias=False)
-            self.k_proj = nn.Linear(hidden_size, self.kv_heads * self.head_dim, bias=False)
-            self.v_proj = nn.Linear(hidden_size, self.kv_heads * self.head_dim, bias=False)
-            self.o_proj = nn.Linear(self.num_heads * self.head_dim, hidden_size, bias=False)
-            self.q_norm = ANESafeRMSNorm(self.head_dim, eps=eps, with_scale=True)
-            self.k_norm = ANESafeRMSNorm(self.head_dim, eps=eps, with_scale=True)
-            self.v_norm = ANESafeRMSNorm(self.head_dim, eps=eps, with_scale=False)
-            self.post_attention_layernorm = ANESafeRMSNorm(hidden_size, eps=eps)
-
-            self.pre_feedforward_layernorm = ANESafeRMSNorm(hidden_size, eps=eps)
-            self.gate_proj = nn.Linear(hidden_size, intermediate_size, bias=False)
-            self.up_proj = nn.Linear(hidden_size, intermediate_size, bias=False)
-            self.down_proj = nn.Linear(intermediate_size, hidden_size, bias=False)
-            self.post_feedforward_layernorm = ANESafeRMSNorm(hidden_size, eps=eps)
-
-            self.per_layer_input_gate = nn.Linear(hidden_size, ple_size, bias=False)
-            self.per_layer_projection = nn.Linear(ple_size, hidden_size, bias=False)
-            self.post_per_layer_input_norm = ANESafeRMSNorm(hidden_size, eps=eps)
-            self.ple_layer_proj = nn.Linear(hidden_size, ple_size, bias=False)
-            self.ple_layer_norm = ANESafeRMSNorm(ple_size, eps=eps)
-            self.ple_scale = 1.0 / math.sqrt(float(hidden_size))
-            self.layer_scalar = nn.Parameter(torch.ones(1, dtype=torch.float32))
-
-        def forward(
-            self,
-            x: torch.Tensor,
-            inputs_embeds: torch.Tensor,
-            global_bias: torch.Tensor,
-        ) -> torch.Tensor:
-            normed = self.input_layernorm(x)
-            q = self.q_norm(self.q_proj(normed).view(1, max_seq, self.num_heads, self.head_dim)).transpose(1, 2)
-            k = self.k_norm(self.k_proj(normed).view(1, max_seq, self.kv_heads, self.head_dim)).transpose(1, 2)
-            v = self.v_norm(self.v_proj(normed).view(1, max_seq, self.kv_heads, self.head_dim)).transpose(1, 2)
-
-            q = q * self.rope_cos + rotate_half(torch, q) * self.rope_sin
-            k = k * self.rope_cos + rotate_half(torch, k) * self.rope_sin
-
-            # Pure 4D GQA head expansion (avoids 5D unsqueeze/tile ops that ANEC rejects to CPU)
-            if self.kv_heads == 2 and self.num_heads == 4:
-                k = torch.cat([k[:, 0:1, :, :], k[:, 0:1, :, :], k[:, 1:2, :, :], k[:, 1:2, :, :]], dim=1)
-                v = torch.cat([v[:, 0:1, :, :], v[:, 0:1, :, :], v[:, 1:2, :, :], v[:, 1:2, :, :]], dim=1)
-
-            scores = torch.matmul(q, k.transpose(-2, -1)) + global_bias
-            attn = torch.softmax(scores, dim=-1)
-            attn_out = torch.matmul(attn, v).transpose(1, 2).contiguous().view(1, max_seq, self.num_heads * self.head_dim)
-            x = x + self.post_attention_layernorm(self.o_proj(attn_out))
-
-            ff = self.pre_feedforward_layernorm(x)
-            act = torch.nn.functional.gelu(self.gate_proj(ff), approximate="tanh") * self.up_proj(ff)
-            x = x + self.post_feedforward_layernorm(self.down_proj(act))
-
-            ple_in = self.ple_layer_norm(self.ple_layer_proj(inputs_embeds) * self.ple_scale)
-            gated = torch.nn.functional.gelu(self.per_layer_input_gate(x), approximate="tanh") * ple_in
-            x = x + self.post_per_layer_input_norm(self.per_layer_projection(gated))
-            return x * self.layer_scalar
-
-    class EmbeddingGemma2TextANEWrapper(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.layers = nn.ModuleList([TextLayer(i) for i in range(num_layers)])
-            self.norm = ANESafeRMSNorm(hidden_size, eps=eps)
-            self.embedding_projection = nn.Linear(hidden_size, embedding_dim, bias=False)
-
-        def forward(self, packed_input: torch.Tensor) -> torch.Tensor:
-            # Static-shape tensor: [1, 512, 513] = inputs_embeds [1, 512, 512] || attention_mask [1, 512, 1]
-            inputs_embeds = packed_input[:, :, :hidden_size]
-            mask_exp = packed_input[:, :, hidden_size:]  # [1, 512, 1]
-            # Key padding bias: [1, 1, 1, 512], 0.0 for valid keys, -1e4 for padded keys
-            global_bias = (1.0 - mask_exp).permute(0, 2, 1).unsqueeze(1) * (-1e4)
-
-            h = inputs_embeds
-            for layer in self.layers:
-                h = layer(h, inputs_embeds, global_bias)
-            h = self.norm(h)
-
-            denom = torch.clamp(mask_exp.sum(dim=1), min=1.0)
-            pooled = (h * mask_exp).sum(dim=1) / denom  # [1, 512]
-            proj = self.embedding_projection(pooled)  # [1, 768]
-            # Scale-safe L2 normalize
-            proj_scaled = proj * FP16_SAFE_RMS_PRESCALE
-            norm = torch.rsqrt(torch.sum(proj_scaled * proj_scaled, dim=-1, keepdim=True) + 1e-4)
-            return proj_scaled * norm
-
-    model = EmbeddingGemma2TextANEWrapper().eval()
-
-    with torch.no_grad():
-        ple_proj_all = get_tensor(
-            state,
-            "language_model.ple.per_layer_model_projection.weight",
-            "ple.per_layer_model_projection.weight",
-        )
-        ple_norm_w = get_tensor(
-            state,
-            "language_model.ple.per_layer_projection_norm.weight",
-            "ple.per_layer_projection_norm.weight",
-        )
-        for i, layer in enumerate(model.layers):
-            lp = f"language_model.layers.{i}"
-            sp = f"layers.{i}"
-            layer.ple_layer_proj.weight.copy_(ple_proj_all[i * ple_size : (i + 1) * ple_size, :])
-            layer.ple_layer_norm.weight.copy_(ple_norm_w)
-            layer.input_layernorm.weight.copy_(get_tensor(state, f"{lp}.input_layernorm.weight", f"{sp}.input_layernorm.weight"))
-            layer.post_attention_layernorm.weight.copy_(get_tensor(state, f"{lp}.post_attention_layernorm.weight", f"{sp}.post_attention_layernorm.weight"))
-            layer.pre_feedforward_layernorm.weight.copy_(get_tensor(state, f"{lp}.pre_feedforward_layernorm.weight", f"{sp}.pre_feedforward_layernorm.weight"))
-            layer.post_feedforward_layernorm.weight.copy_(get_tensor(state, f"{lp}.post_feedforward_layernorm.weight", f"{sp}.post_feedforward_layernorm.weight"))
-
-            layer.q_proj.weight.copy_(get_tensor(state, f"{lp}.self_attn.q_proj.weight", f"{sp}.self_attn.q_proj.weight"))
-            layer.k_proj.weight.copy_(get_tensor(state, f"{lp}.self_attn.k_proj.weight", f"{sp}.self_attn.k_proj.weight"))
-            layer.v_proj.weight.copy_(get_tensor(state, f"{lp}.self_attn.v_proj.weight", f"{sp}.self_attn.v_proj.weight"))
-            layer.o_proj.weight.copy_(get_tensor(state, f"{lp}.self_attn.o_proj.weight", f"{sp}.self_attn.o_proj.weight"))
-            layer.q_norm.weight.copy_(get_tensor(state, f"{lp}.self_attn.q_norm.weight", f"{sp}.self_attn.q_norm.weight"))
-            layer.k_norm.weight.copy_(get_tensor(state, f"{lp}.self_attn.k_norm.weight", f"{sp}.self_attn.k_norm.weight"))
-
-            layer.gate_proj.weight.copy_(get_tensor(state, f"{lp}.mlp.gate_proj.weight", f"{sp}.mlp.gate_proj.weight"))
-            layer.up_proj.weight.copy_(get_tensor(state, f"{lp}.mlp.up_proj.weight", f"{sp}.mlp.up_proj.weight"))
-            layer.down_proj.weight.copy_(get_tensor(state, f"{lp}.mlp.down_proj.weight", f"{sp}.mlp.down_proj.weight"))
-
-            layer.per_layer_input_gate.weight.copy_(get_tensor(state, f"{lp}.ple_block.per_layer_input_gate.weight", f"{sp}.ple_block.per_layer_input_gate.weight"))
-            layer.per_layer_projection.weight.copy_(get_tensor(state, f"{lp}.ple_block.per_layer_projection.weight", f"{sp}.ple_block.per_layer_projection.weight"))
-            layer.post_per_layer_input_norm.weight.copy_(get_tensor(state, f"{lp}.ple_block.post_per_layer_input_norm.weight", f"{sp}.ple_block.post_per_layer_input_norm.weight"))
-            layer.layer_scalar.copy_(get_tensor(state, f"{lp}.layer_scalar", f"{sp}.layer_scalar"))
-
-        model.norm.weight.copy_(get_tensor(state, "language_model.norm.weight", "norm.weight"))
-        model.embedding_projection.weight.copy_(get_tensor(
-            state, "language_model.embedding_projection.weight", "embedding_projection.weight"
-        ))
-        # Clamp all parameters and buffers to IEEE-754 FP16 finite range [-65500, 65500] so ANEC never sees Inf
-        for name, param in model.named_parameters():
-            max_abs = float(param.abs().max().item())
-            if max_abs > 65500.0:
-                print(f"  [FP16 clamp] parameter {name} max_abs={max_abs:.1f} -> clamped to 65500.0")
-                param.clamp_(-65500.0, 65500.0)
-        for name, buf in model.named_buffers():
-            if buf.is_floating_point():
-                max_abs = float(buf.abs().max().item())
-                if max_abs > 65500.0:
-                    print(f"  [FP16 clamp] buffer {name} max_abs={max_abs:.1f} -> clamped to 65500.0")
-                    buf.clamp_(-65500.0, 65500.0)
-
     packed_dim = hidden_size + 1  # 512 embeds + 1 attention_mask
-    ex_packed = torch.zeros(1, max_seq, packed_dim, dtype=torch.float32)
-    ex_packed[:, :, hidden_size] = 1.0
-    traced = torch.jit.trace(model, (ex_packed,))
 
-    mlmodel = ct.convert(
-        traced,
-        inputs=[
-            ct.TensorType(name="packed_input", shape=(1, max_seq, packed_dim)),
-        ],
-        outputs=[ct.TensorType(name="embedding")],
-        convert_to="mlprogram",
-        compute_precision=ct.precision.FLOAT16,
-        minimum_deployment_target=ct.target.macOS15,
-    )
+    def build_static_text_model(seq_len: int) -> nn.Module:
+        class TextLayer(nn.Module):
+            def __init__(self, idx: int):
+                super().__init__()
+                ltype = layer_types[idx]
+                lp = f"language_model.layers.{idx}"
+                sp = f"layers.{idx}"
+                q_w = get_tensor(state, f"{lp}.self_attn.q_proj.weight", f"{sp}.self_attn.q_proj.weight")
+                k_w = get_tensor(state, f"{lp}.self_attn.k_proj.weight", f"{sp}.self_attn.k_proj.weight")
+                self.num_heads = num_heads
+                self.head_dim = int(q_w.shape[0] // self.num_heads)
+                self.kv_heads = int(k_w.shape[0] // self.head_dim)
+                self.kv_repeats = self.num_heads // self.kv_heads
+                self.is_global = (ltype == "full_attention")
+                rope_base = float(rope_params.get(ltype, {}).get("rope_theta", 1000000.0 if self.is_global else 10000.0))
+
+                cos_1d, sin_1d = precompute_1d_rope(torch, max_seq=seq_len, head_dim=self.head_dim, base=rope_base)
+                self.register_buffer("rope_cos", cos_1d.view(1, 1, seq_len, self.head_dim))
+                self.register_buffer("rope_sin", sin_1d.view(1, 1, seq_len, self.head_dim))
+
+                self.input_layernorm = ANESafeRMSNorm(hidden_size, eps=eps)
+                self.q_proj = nn.Linear(hidden_size, self.num_heads * self.head_dim, bias=False)
+                self.k_proj = nn.Linear(hidden_size, self.kv_heads * self.head_dim, bias=False)
+                self.v_proj = nn.Linear(hidden_size, self.kv_heads * self.head_dim, bias=False)
+                self.o_proj = nn.Linear(self.num_heads * self.head_dim, hidden_size, bias=False)
+                self.q_norm = ANESafeRMSNorm(self.head_dim, eps=eps, with_scale=True)
+                self.k_norm = ANESafeRMSNorm(self.head_dim, eps=eps, with_scale=True)
+                self.v_norm = ANESafeRMSNorm(self.head_dim, eps=eps, with_scale=False)
+                self.post_attention_layernorm = ANESafeRMSNorm(hidden_size, eps=eps)
+
+                self.pre_feedforward_layernorm = ANESafeRMSNorm(hidden_size, eps=eps)
+                self.gate_proj = nn.Linear(hidden_size, intermediate_size, bias=False)
+                self.up_proj = nn.Linear(hidden_size, intermediate_size, bias=False)
+                self.down_proj = nn.Linear(intermediate_size, hidden_size, bias=False)
+                self.post_feedforward_layernorm = ANESafeRMSNorm(hidden_size, eps=eps)
+
+                self.per_layer_input_gate = nn.Linear(hidden_size, ple_size, bias=False)
+                self.per_layer_projection = nn.Linear(ple_size, hidden_size, bias=False)
+                self.post_per_layer_input_norm = ANESafeRMSNorm(hidden_size, eps=eps)
+                self.ple_layer_proj = nn.Linear(hidden_size, ple_size, bias=False)
+                self.ple_layer_norm = ANESafeRMSNorm(ple_size, eps=eps)
+                self.ple_scale = 1.0 / math.sqrt(float(hidden_size))
+                self.layer_scalar = nn.Parameter(torch.ones(1, dtype=torch.float32))
+
+            def forward(
+                self,
+                x: torch.Tensor,
+                inputs_embeds: torch.Tensor,
+                attn_bias: torch.Tensor,
+            ) -> torch.Tensor:
+                normed = self.input_layernorm(x)
+                q = self.q_norm(self.q_proj(normed).view(1, seq_len, self.num_heads, self.head_dim)).transpose(1, 2)
+                k = self.k_norm(self.k_proj(normed).view(1, seq_len, self.kv_heads, self.head_dim)).transpose(1, 2)
+                v = self.v_norm(self.v_proj(normed).view(1, seq_len, self.kv_heads, self.head_dim)).transpose(1, 2)
+
+                q = q * self.rope_cos + rotate_half(torch, q) * self.rope_sin
+                k = k * self.rope_cos + rotate_half(torch, k) * self.rope_sin
+
+                # Pure 4D GQA head expansion (avoids 5D unsqueeze/tile ops that ANEC rejects to CPU)
+                if self.kv_heads == 2 and self.num_heads == 4:
+                    k = torch.cat([k[:, 0:1, :, :], k[:, 0:1, :, :], k[:, 1:2, :, :], k[:, 1:2, :, :]], dim=1)
+                    v = torch.cat([v[:, 0:1, :, :], v[:, 0:1, :, :], v[:, 1:2, :, :], v[:, 1:2, :, :]], dim=1)
+
+                scores = torch.matmul(q, k.transpose(-2, -1)) + attn_bias
+                attn = torch.softmax(scores, dim=-1)
+                attn_out = torch.matmul(attn, v).transpose(1, 2).contiguous().view(1, seq_len, self.num_heads * self.head_dim)
+                x = x + self.post_attention_layernorm(self.o_proj(attn_out))
+
+                ff = self.pre_feedforward_layernorm(x)
+                act = torch.nn.functional.gelu(self.gate_proj(ff), approximate="tanh") * self.up_proj(ff)
+                x = x + self.post_feedforward_layernorm(self.down_proj(act))
+
+                ple_in = self.ple_layer_norm(self.ple_layer_proj(inputs_embeds) * self.ple_scale)
+                gated = torch.nn.functional.gelu(self.per_layer_input_gate(x), approximate="tanh") * ple_in
+                x = x + self.post_per_layer_input_norm(self.per_layer_projection(gated))
+                return x * self.layer_scalar
+
+        class EmbeddingGemma2TextANEWrapper(nn.Module):
+            def __init__(self):
+                super().__init__()
+                if seq_len > sliding_window:
+                    idx = torch.arange(seq_len)
+                    sliding_band = torch.where(
+                        (idx.unsqueeze(1) - idx.unsqueeze(0)).abs() <= sliding_window,
+                        torch.zeros(seq_len, seq_len, dtype=torch.float32),
+                        torch.full((seq_len, seq_len), -1e4, dtype=torch.float32),
+                    ).view(1, 1, seq_len, seq_len)
+                    self.register_buffer("sliding_band_bias", sliding_band)
+                else:
+                    self.sliding_band_bias = None
+                self.layers = nn.ModuleList([TextLayer(i) for i in range(num_layers)])
+                self.norm = ANESafeRMSNorm(hidden_size, eps=eps)
+                self.embedding_projection = nn.Linear(hidden_size, embedding_dim, bias=False)
+
+            def forward(self, packed_input: torch.Tensor) -> torch.Tensor:
+                inputs_embeds = packed_input[:, :, :hidden_size]
+                mask_exp = packed_input[:, :, hidden_size:]
+                global_bias = (1.0 - mask_exp).permute(0, 2, 1).unsqueeze(1) * (-1e4)
+                local_bias = (
+                    global_bias + self.sliding_band_bias
+                    if self.sliding_band_bias is not None
+                    else global_bias
+                )
+
+                h = inputs_embeds
+                for layer in self.layers:
+                    bias = global_bias if layer.is_global else local_bias
+                    h = layer(h, inputs_embeds, bias)
+                h = self.norm(h)
+
+                denom = torch.clamp(mask_exp.sum(dim=1), min=1.0)
+                pooled = (h * mask_exp).sum(dim=1) / denom
+                proj = self.embedding_projection(pooled)
+                proj_scaled = proj * FP16_SAFE_RMS_PRESCALE
+                norm = torch.rsqrt(torch.sum(proj_scaled * proj_scaled, dim=-1, keepdim=True) + 1e-4)
+                return proj_scaled * norm
+
+        model = EmbeddingGemma2TextANEWrapper().eval()
+        with torch.no_grad():
+            ple_proj_all = get_tensor(
+                state,
+                "language_model.ple.per_layer_model_projection.weight",
+                "ple.per_layer_model_projection.weight",
+            )
+            ple_norm_w = get_tensor(
+                state,
+                "language_model.ple.per_layer_projection_norm.weight",
+                "ple.per_layer_projection_norm.weight",
+            )
+            for i, layer in enumerate(model.layers):
+                lp = f"language_model.layers.{i}"
+                sp = f"layers.{i}"
+                layer.ple_layer_proj.weight.copy_(ple_proj_all[i * ple_size : (i + 1) * ple_size, :])
+                layer.ple_layer_norm.weight.copy_(ple_norm_w)
+                layer.input_layernorm.weight.copy_(get_tensor(state, f"{lp}.input_layernorm.weight", f"{sp}.input_layernorm.weight"))
+                layer.post_attention_layernorm.weight.copy_(get_tensor(state, f"{lp}.post_attention_layernorm.weight", f"{sp}.post_attention_layernorm.weight"))
+                layer.pre_feedforward_layernorm.weight.copy_(get_tensor(state, f"{lp}.pre_feedforward_layernorm.weight", f"{sp}.pre_feedforward_layernorm.weight"))
+                layer.post_feedforward_layernorm.weight.copy_(get_tensor(state, f"{lp}.post_feedforward_layernorm.weight", f"{sp}.post_feedforward_layernorm.weight"))
+
+                layer.q_proj.weight.copy_(get_tensor(state, f"{lp}.self_attn.q_proj.weight", f"{sp}.self_attn.q_proj.weight"))
+                layer.k_proj.weight.copy_(get_tensor(state, f"{lp}.self_attn.k_proj.weight", f"{sp}.self_attn.k_proj.weight"))
+                layer.v_proj.weight.copy_(get_tensor(state, f"{lp}.self_attn.v_proj.weight", f"{sp}.self_attn.v_proj.weight"))
+                layer.o_proj.weight.copy_(get_tensor(state, f"{lp}.self_attn.o_proj.weight", f"{sp}.self_attn.o_proj.weight"))
+                layer.q_norm.weight.copy_(get_tensor(state, f"{lp}.self_attn.q_norm.weight", f"{sp}.self_attn.q_norm.weight"))
+                layer.k_norm.weight.copy_(get_tensor(state, f"{lp}.self_attn.k_norm.weight", f"{sp}.self_attn.k_norm.weight"))
+
+                layer.gate_proj.weight.copy_(get_tensor(state, f"{lp}.mlp.gate_proj.weight", f"{sp}.mlp.gate_proj.weight"))
+                layer.up_proj.weight.copy_(get_tensor(state, f"{lp}.mlp.up_proj.weight", f"{sp}.mlp.up_proj.weight"))
+                layer.down_proj.weight.copy_(get_tensor(state, f"{lp}.mlp.down_proj.weight", f"{sp}.mlp.down_proj.weight"))
+
+                layer.per_layer_input_gate.weight.copy_(get_tensor(state, f"{lp}.ple_block.per_layer_input_gate.weight", f"{sp}.ple_block.per_layer_input_gate.weight"))
+                layer.per_layer_projection.weight.copy_(get_tensor(state, f"{lp}.ple_block.per_layer_projection.weight", f"{sp}.ple_block.per_layer_projection.weight"))
+                layer.post_per_layer_input_norm.weight.copy_(get_tensor(state, f"{lp}.ple_block.post_per_layer_input_norm.weight", f"{sp}.ple_block.post_per_layer_input_norm.weight"))
+                layer.layer_scalar.copy_(get_tensor(state, f"{lp}.layer_scalar", f"{sp}.layer_scalar"))
+
+            model.norm.weight.copy_(get_tensor(state, "language_model.norm.weight", "norm.weight"))
+            model.embedding_projection.weight.copy_(get_tensor(
+                state, "language_model.embedding_projection.weight", "embedding_projection.weight"
+            ))
+            for name, param in model.named_parameters():
+                max_abs = float(param.abs().max().item())
+                if max_abs > 65500.0:
+                    print(f"  [FP16 clamp] parameter {name} max_abs={max_abs:.1f} -> clamped to 65500.0")
+                    param.clamp_(-65500.0, 65500.0)
+            for name, buf in model.named_buffers():
+                if buf.is_floating_point():
+                    max_abs = float(buf.abs().max().item())
+                    if max_abs > 65500.0:
+                        print(f"  [FP16 clamp] buffer {name} max_abs={max_abs:.1f} -> clamped to 65500.0")
+                        buf.clamp_(-65500.0, 65500.0)
+        return model
 
     pkg_path = out_dir / "EmbeddingGemma2TextANE.mlpackage"
-    mlmodel.save(str(pkg_path))
+    if pkg_path.exists():
+        shutil.rmtree(pkg_path)
+
+    if len(sorted_buckets) == 1:
+        b = sorted_buckets[0]
+        model = build_static_text_model(b)
+        ex_packed = torch.zeros(1, b, packed_dim, dtype=torch.float32)
+        ex_packed[:, :, hidden_size] = 1.0
+        traced = torch.jit.trace(model, (ex_packed,))
+        mlmodel = ct.convert(
+            traced,
+            inputs=[ct.TensorType(name="packed_input", shape=(1, b, packed_dim))],
+            outputs=[ct.TensorType(name="embedding")],
+            convert_to="mlprogram",
+            compute_precision=ct.precision.FLOAT16,
+            minimum_deployment_target=ct.target.macOS15,
+        )
+        mlmodel.save(str(pkg_path))
+    else:
+        with tempfile.TemporaryDirectory(prefix="heylook_ane_text_") as tmp_dir:
+            tmp_root = Path(tmp_dir)
+            desc = ct.utils.MultiFunctionDescriptor()
+            for b in sorted_buckets:
+                print(f"  converting static function seq_{b}...")
+                model = build_static_text_model(b)
+                ex_packed = torch.zeros(1, b, packed_dim, dtype=torch.float32)
+                ex_packed[:, :, hidden_size] = 1.0
+                traced = torch.jit.trace(model, (ex_packed,))
+                mb = ct.convert(
+                    traced,
+                    inputs=[ct.TensorType(name="packed_input", shape=(1, b, packed_dim))],
+                    outputs=[ct.TensorType(name="embedding")],
+                    convert_to="mlprogram",
+                    compute_precision=ct.precision.FLOAT16,
+                    minimum_deployment_target=ct.target.macOS15,
+                )
+                part_pkg = tmp_root / f"seq_{b}.mlpackage"
+                mb.save(str(part_pkg))
+                desc.add_function(
+                    str(part_pkg),
+                    src_function_name="main",
+                    target_function_name=f"seq_{b}",
+                )
+            desc.default_function_name = f"seq_{default_bucket}"
+            print(f"  merging {len(sorted_buckets)} functions into deduplicated Multi-Function MLProgram...")
+            ct.utils.save_multifunction(desc, str(pkg_path))
+
     if compile_modelc:
+        modelc_path = out_dir / "EmbeddingGemma2TextANE.mlmodelc"
+        if modelc_path.exists():
+            shutil.rmtree(modelc_path)
         subprocess.run(
             ["xcrun", "coremlcompiler", "compile", str(pkg_path), str(out_dir)],
             check=True,
@@ -544,11 +601,13 @@ def export_audio_tower(checkpoint_dir: Path, state: dict, out_dir: Path, compile
     rel_pos_embed = torch.cat([torch.sin(angles), torch.cos(angles)], dim=-1)  # [13, 1024]
 
     # Precompute visibleKeys additive bias [1, 1, 63, 12, 24]
+    # Exclusive past bound (`dist < past_horizon`, i.e. 12 valid keys 0..11) matches
+    # transformers `sliding_window_mask_function((attention_context_left - 1, 0))`, mlx-vlm, and mlx-swift-lm.
     row = torch.arange(chunk_size).view(1, chunk_size, 1)
     col = torch.arange(context_size).view(1, 1, context_size)
     key_idx = torch.arange(block_count).view(block_count, 1, 1) * chunk_size - past_horizon + col
     dist = row + past_horizon - col
-    valid = (dist >= 0) & (dist <= past_horizon) & (key_idx >= 0) & (key_idx < subsampled_len)
+    valid = (dist >= 0) & (dist < past_horizon) & (key_idx >= 0) & (key_idx < subsampled_len)
     attn_mask_bias = torch.where(valid, torch.zeros_like(dist, dtype=torch.float32), torch.full_like(dist, -1e4, dtype=torch.float32))
     attn_mask_bias = attn_mask_bias.view(1, 1, block_count, chunk_size, context_size)
 
@@ -792,8 +851,13 @@ def export_audio_tower(checkpoint_dir: Path, state: dict, out_dir: Path, compile
 
     out_dir.mkdir(parents=True, exist_ok=True)
     pkg_path = out_dir / "EmbeddingGemma2AudioANE.mlpackage"
+    if pkg_path.exists():
+        shutil.rmtree(pkg_path)
     mlmodel.save(str(pkg_path))
     if compile_modelc:
+        modelc_path = out_dir / "EmbeddingGemma2AudioANE.mlmodelc"
+        if modelc_path.exists():
+            shutil.rmtree(modelc_path)
         subprocess.run(
             ["xcrun", "coremlcompiler", "compile", str(pkg_path), str(out_dir)],
             check=True,
@@ -828,6 +892,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Which EmbeddingGemma 2 towers to export",
     )
     parser.add_argument(
+        "--buckets",
+        type=str,
+        default=",".join(str(b) for b in TEXT_SEQUENCE_BUCKETS),
+        help="Comma-separated static sequence buckets for Multi-Function EmbeddingGemma2TextANE (default: 128,256,512,1024,2048)",
+    )
+    parser.add_argument(
         "--compile",
         action="store_true",
         help="Also run `xcrun coremlcompiler compile` to produce .mlmodelc bundles",
@@ -838,6 +908,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Inspect checkpoint config and print planned ANE shape buckets without running coremltools",
     )
     args = parser.parse_args(argv)
+    buckets = sorted({int(p.strip()) for p in args.buckets.split(",") if p.strip()})
 
     cfg = inspect_checkpoint(args.checkpoint)
     out_dir = args.out_dir or (args.checkpoint / "coreml")
@@ -848,7 +919,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "out_dir": str(out_dir),
             "model_type": cfg.get("model_type"),
             "vision_buckets_hw": VISION_RESOLUTION_BUCKETS,
-            "text_sequence_buckets": TEXT_SEQUENCE_BUCKETS,
+            "text_sequence_buckets": buckets,
             "fp16_safe_rms_prescale": FP16_SAFE_RMS_PRESCALE,
         }, indent=2))
         return 0
@@ -868,7 +939,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if "text" in args.components:
         print("Exporting Text & Fusion Backbone (EmbeddingGemma2TextANE + embed_tokens_fp16.bin)...")
-        pkg = export_text_backbone(args.checkpoint, state, out_dir, args.compile)
+        pkg = export_text_backbone(args.checkpoint, state, out_dir, args.compile, buckets=buckets)
         print(f"  -> {pkg}")
 
     return 0

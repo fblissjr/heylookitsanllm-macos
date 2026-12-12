@@ -609,36 +609,20 @@ struct EmbeddingsStudioSurface: View {
     }
 
     @ViewBuilder
-    private func engineStatusBadge(contrastStyle: AdaptiveContrastStyle) -> some View {
-        if viewModel.isActiveEmbeddingEngineSynthetic && viewModel.embeddings.selectedBackend == .nativeMLX {
-            HStack(spacing: 5) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.orange)
-                Text("No real embedding checkpoint loaded — synthetic fallback blocked")
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(.orange)
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(Capsule().fill(Color.orange.opacity(contrastStyle.bannerFillOpacity)))
-            .overlay {
-                Capsule().strokeBorder(contrastStyle.borderColor(.orange), lineWidth: contrastStyle.isIncreased ? 1 : 0)
-            }
-        } else {
-            HStack(spacing: 5) {
-                Circle()
-                    .fill(Color.green)
-                    .frame(width: 7, height: 7)
-                Text(
-                    viewModel.embeddings.selectedEmbeddingModelID.isEmpty
-                        ? viewModel.activeQueryTowersLabel
-                        : "\(viewModel.embeddings.selectedEmbeddingModelID) • \(viewModel.activeQueryTowersLabel)"
-                )
-                .font(.caption2.monospaced())
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .truncationMode(.middle)
-            }
+    private func engineStatusBadge(contrastStyle _: AdaptiveContrastStyle) -> some View {
+        HStack(spacing: 5) {
+            Circle()
+                .fill(Color.green)
+                .frame(width: 7, height: 7)
+            Text(
+                viewModel.embeddings.selectedEmbeddingModelID.isEmpty
+                    ? viewModel.activeQueryTowersLabel
+                    : "\(viewModel.embeddings.selectedEmbeddingModelID) • \(viewModel.activeQueryTowersLabel)"
+            )
+            .font(.caption2.monospaced())
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .truncationMode(.middle)
         }
     }
 

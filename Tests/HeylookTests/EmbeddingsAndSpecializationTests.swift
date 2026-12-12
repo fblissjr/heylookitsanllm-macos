@@ -931,5 +931,126 @@ struct EmbeddingsAndSpecializationTests {
         #expect(forced280.height == 672 && forced280.width == 960)
         let forced140 = try #require(ANECoreMLRuntime.prepareImagePixels(from: cg, forVideoBudget: false, visionTokens: 140))
         #expect(forced140.height == 480 && forced140.width == 672)
+
+        // 4. Non-string windows.sampling is rejected with 422 (never silently coerced to .fps)
+        let dummyVideoB64 = Data("FAKE_MP4".utf8).base64EncodedString()
+        let badSamplingType = try await harness.sendJSON(
+            "POST",
+            "/v1/embeddings",
+            object: [
+                "model": "custom-emb-mlx",
+                "input": [[
+                    "content": [[
+                        "type": "video",
+                        "source": ["type": "base64", "media_type": "video/mp4", "data": dummyVideoB64],
+                        "windows": ["seconds": 8.0, "sampling": 123],
+                    ]],
+                ]],
+            ]
+        )
+        #expect(badSamplingType.status == 422)
+
+        // 5. GPU aspect-preserving 48px target sizing preserves aspect ratios across vision_tokens ladder
+        for budget in EmbeddingRequestLimits.gemma2VisionTokens {
+            let sz = ANECoreMLRuntime.aspectPreservingTargetSize(width: 1920, height: 1080, maxSoftTokens: budget)
+            #expect(sz.width % 48 == 0 && sz.height % 48 == 0)
+            #expect((sz.width / 48) * (sz.height / 48) <= budget)
+            #expect(sz.width > sz.height)
+        }
+    }
+
+    @Test("CheckpointPieceTokenizer honors BPE merge ranks, added_tokens, EmbeddingModelFacts ANE clamping, and FactChecking/CodeRetrieval prompts")
+    func testBPEMergesAddedTokensANEFactsAndPromptNames() throws {
+        let sandbox = try TestTempSandbox(prefix: "heylook_bpe_tok")
+        defer { sandbox.cleanup() }
+
+        // BPE merge rank test: greedy longest-match would greedily take "abc" (if present) or "ab"+"c",
+        // whereas BPE merge rank 0 = ("b", "c") -> "bc" followed by rank 1 = ("a", "bc") -> "abc"
+        // vs rank 0 = ("b", "c") -> "bc" without ("a", "bc") produces ["a", "bc"] even when "ab" is in vocab!
+        let bpeTokenizerJSON = """
+        {
+          "normalizer": {"type": "Replace", "pattern": {"String": " "}, "content": "▁"},
+          "added_tokens": [
+            {"id": 258880, "content": "<|image|>", "special": true}
+          ],
+          "model": {
+            "type": "BPE",
+            "vocab": {
+              "<pad>": 0, "<eos>": 1, "<bos>": 2, "<unk>": 3,
+              "▁": 4, "a": 5, "b": 6, "c": 7,
+              "ab": 8, "bc": 9, "▁a": 10
+            },
+            "merges": [
+              ["b", "c"],
+              ["a", "b"],
+              ["▁", "a"]
+            ]
+          }
+        }
+        """
+        try bpeTokenizerJSON.write(
+            to: sandbox.modelsDir.appendingPathComponent("tokenizer.json"),
+            atomically: true,
+            encoding: .utf8
+        )
+        let bpeTok = try #require(CheckpointPieceTokenizer.load(from: sandbox.modelsDir))
+        // Greedy longest-match on "abc" would emit [8 ("ab"), 7 ("c")]; true BPE merges ("b","c") first -> [5 ("a"), 9 ("bc")]!
+        #expect(bpeTok.encode("abc") == [5, 9])
+        // Added token splits cleanly around BPE text without merging across boundary
+        #expect(bpeTok.encode("abc<|image|> a") == [5, 9, 258880, 10])
+
+        // Verify EmbeddingModelFacts clamps ANE maxInputTokens, videoWindows.maxSeconds, and compiled modalities
+        let aneDir = sandbox.modelsDir.appendingPathComponent("emb-ane-facts", isDirectory: true)
+        let coremlDir = aneDir.appendingPathComponent("coreml", isDirectory: true)
+        try FileManager.default.createDirectory(at: coremlDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: aneDir.appendingPathComponent("1_Pooling"), withIntermediateDirectories: true)
+        try """
+        {
+          "model_type": "embedding_gemma2",
+          "text_config": {"hidden_size": 512, "num_hidden_layers": 24, "embedding_dim": 768},
+          "vision_config": {"default_output_length": 280},
+          "audio_config": {"hidden_size": 1024}
+        }
+        """.write(to: aneDir.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+        try """
+        {"pooling_mode": "mean", "embedding_dimension": 768}
+        """.write(to: aneDir.appendingPathComponent("1_Pooling/config.json"), atomically: true, encoding: .utf8)
+        try """
+        {"prompts": {"FactChecking": "task: fact checking | query: ", "CodeRetrieval": "task: code retrieval | query: "}}
+        """.write(to: aneDir.appendingPathComponent("config_sentence_transformers.json"), atomically: true, encoding: .utf8)
+        try """
+        {"video_processor": {"fps": 1.0, "max_frames": 32, "max_soft_tokens": 140}}
+        """.write(to: aneDir.appendingPathComponent("processor_config.json"), atomically: true, encoding: .utf8)
+
+        let textBundle = coremlDir.appendingPathComponent("EmbeddingGemma2TextANE.mlmodelc", isDirectory: true)
+        try FileManager.default.createDirectory(at: textBundle, withIntermediateDirectories: true)
+        try Data([0x01]).write(to: textBundle.appendingPathComponent("coremldata.bin"))
+        try """
+        [{"functions": [
+          {"name": "seq_512", "inputSchema": [{"name": "packed_input", "shape": "[1, 512, 513]"}]},
+          {"name": "seq_2048", "inputSchema": [{"name": "packed_input", "shape": "[1, 2048, 513]"}]}
+        ]}]
+        """.write(to: textBundle.appendingPathComponent("metadata.json"), atomically: true, encoding: .utf8)
+        let visBundle = coremlDir.appendingPathComponent("EmbeddingGemma2VisionANE.mlmodelc", isDirectory: true)
+        try FileManager.default.createDirectory(at: visBundle, withIntermediateDirectories: true)
+        try Data([0x01]).write(to: visBundle.appendingPathComponent("coremldata.bin"))
+
+        let desc = try NativeMLXEmbeddingGemma2.CheckpointDescriptor.load(from: aneDir)
+        #expect(desc.embeddingDim == 768)
+        #expect(desc.poolingModeMeanTokens == true)
+
+        let aneFacts = EmbeddingModelFacts.fromCheckpoint(desc, computePlacement: "ane", modelPath: aneDir)
+        #expect(aneFacts.maxInputTokens == 2048)
+        #expect(aneFacts.modalities == ["text", "image", "video"]) // AudioANE absent -> gated off
+        #expect(aneFacts.videoWindows?.maxSeconds == 13.0)
+        #expect(aneFacts.audioWindows == nil)
+
+        let factRes = try desc.resolvePrompt(for: EmbeddingInput(parts: [.text("earth is round")], task: .factVerification))
+        #expect(factRes.promptName == "FactChecking")
+        #expect(factRes.prefix == "task: fact checking | query: ")
+
+        let codeRes = try desc.resolvePrompt(for: EmbeddingInput(parts: [.text("sort array")], task: .codeRetrieval))
+        #expect(codeRes.promptName == "CodeRetrieval")
+        #expect(codeRes.prefix == "task: code retrieval | query: ")
     }
 }

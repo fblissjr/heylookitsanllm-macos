@@ -53,10 +53,49 @@ public enum EmbeddingModelFacts {
     ) -> EngineEmbeddingFacts {
         let nativeDim = max(1, descriptor.embeddingDim)
         let dimensions = supportedDimensions(forNativeDimension: nativeDim)
-        let modalities = descriptor.supportedModalities
+        let isANE = computePlacement == "ane"
+
+        let modalities: [String]
+        let effectiveMaxInputTokens: Int
+        let effectiveVideoMaxSeconds: Double
+        if isANE, let modelPath {
+            var mods = ["text"]
+            if descriptor.hasVision && ANETowerInspector.locateBundle(for: .visionEncoder, in: modelPath) != nil {
+                mods.append("image")
+                if descriptor.hasVideo {
+                    mods.append("video")
+                }
+            }
+            if descriptor.hasAudio && ANETowerInspector.locateBundle(for: .audioEncoder, in: modelPath) != nil {
+                mods.append("audio")
+            }
+            modalities = mods
+            let aneMaxTokens = ANETowerInspector.textSequenceBuckets(in: modelPath).max() ?? 1_024
+            effectiveMaxInputTokens = min(descriptor.maxInputTokens, aneMaxTokens)
+            let perFrame = max(1, descriptor.videoMaxSoftTokens + 2)
+            let aneFrameBudget = max(1, (effectiveMaxInputTokens - 64) / perFrame)
+            let effFrames = min(descriptor.videoMaxFrames, aneFrameBudget)
+            effectiveVideoMaxSeconds = descriptor.videoFPS > 0
+                ? min(descriptor.maxWindowSeconds, Double(effFrames) / descriptor.videoFPS)
+                : Double(effFrames)
+        } else if isANE {
+            modalities = descriptor.supportedModalities
+            effectiveMaxInputTokens = min(descriptor.maxInputTokens, 1_024)
+            let perFrame = max(1, descriptor.videoMaxSoftTokens + 2)
+            let aneFrameBudget = max(1, (effectiveMaxInputTokens - 64) / perFrame)
+            let effFrames = min(descriptor.videoMaxFrames, aneFrameBudget)
+            effectiveVideoMaxSeconds = descriptor.videoFPS > 0
+                ? min(descriptor.maxWindowSeconds, Double(effFrames) / descriptor.videoFPS)
+                : Double(effFrames)
+        } else {
+            modalities = descriptor.supportedModalities
+            effectiveMaxInputTokens = descriptor.maxInputTokens
+            effectiveVideoMaxSeconds = descriptor.maxWindowSeconds
+        }
+
         let videoWindows: EngineEmbeddingVideoWindows? = modalities.contains("video")
             ? EngineEmbeddingVideoWindows(
-                maxSeconds: descriptor.maxWindowSeconds,
+                maxSeconds: effectiveVideoMaxSeconds,
                 sampling: ["fps", "content"],
                 defaultSampling: "fps",
                 supportsStride: true,
@@ -72,10 +111,10 @@ public enum EmbeddingModelFacts {
             : nil
         let visionTokens: [Int]?
         if modalities.contains("image") {
-            if computePlacement == "ane", let modelPath {
+            if isANE, let modelPath {
                 let buckets = ANETowerInspector.visionTokenBuckets(in: modelPath)
                 visionTokens = buckets.isEmpty ? [140, 280] : buckets
-            } else if computePlacement == "ane" {
+            } else if isANE {
                 visionTokens = [140, 280]
             } else {
                 visionTokens = EmbeddingRequestLimits.gemma2VisionTokens
@@ -88,7 +127,7 @@ public enum EmbeddingModelFacts {
             modalities: modalities,
             dimensions: dimensions,
             nativeDimensions: nativeDim,
-            maxInputTokens: descriptor.maxInputTokens,
+            maxInputTokens: effectiveMaxInputTokens,
             prompts: descriptor.prompts,
             normalization: "l2",
             videoAudio: "separate_audio_block",
@@ -97,7 +136,7 @@ public enum EmbeddingModelFacts {
             visionTokens: visionTokens,
             limits: EngineEmbeddingLimits(
                 maxBatchSize: EmbeddingRequestLimits.maxItems,
-                maxTotalTokens: descriptor.maxInputTokens,
+                maxTotalTokens: effectiveMaxInputTokens,
                 maxImagesPerItem: 8,
                 maxAudioSeconds: ArtifactProcessor.audioWindowSeconds
             ),
@@ -222,16 +261,16 @@ public enum EmbeddingModelFacts {
             return ("", nil)
         }
         let keys: [String] = switch input.task {
-        case .query: ["query", "Retrieval-query"]
-        case .retrievalQuery: ["Retrieval-query", "query"]
-        case .document: ["document", "Retrieval-document"]
-        case .retrievalDocument: ["Retrieval-document", "document"]
+        case .query: ["query", "SearchQuery", "Retrieval-query"]
+        case .retrievalQuery: ["Retrieval-query", "SearchQuery", "query"]
+        case .document: ["document", "Document", "Retrieval-document"]
+        case .retrievalDocument: ["Retrieval-document", "Document", "document"]
         case .questionAnswering: ["QuestionAnswering", "question_answering"]
-        case .factVerification: ["FactVerification", "fact_verification", "fact_checking"]
-        case .sts: ["STS", "sts", "sentence_similarity"]
+        case .factVerification: ["FactChecking", "FactVerification", "fact_checking", "fact_verification"]
+        case .sts: ["STS", "SentenceSimilarity", "sts", "sentence_similarity"]
         case .clustering: ["Clustering", "clustering"]
         case .classification: ["Classification", "classification"]
-        case .codeRetrieval: ["InstructionRetrieval", "code_retrieval", "code"]
+        case .codeRetrieval: ["CodeRetrieval", "InstructionRetrieval", "code_retrieval", "code"]
         case .none: []
         }
         if let matchedKey = keys.first(where: { catalog.prompts[$0] != nil }),

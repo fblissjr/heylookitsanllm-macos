@@ -199,7 +199,9 @@ public final class RemoteWorkbenchBackend: WorkbenchBackend, Sendable {
         let supportsVision = modalities.contains("vision") || capabilities.contains("vision")
         let supportsAudio = modalities.contains("audio") || capabilities.contains("audio")
         let supportsEmbeddings = contract.embedding != nil
+            || modalities.contains("embedding")
             || modalities.contains("embeddings")
+            || capabilities.contains("embedding")
             || capabilities.contains("embeddings")
         let supportsThinking = capabilities.contains("thinking") || contract.thinking != nil
         let contextLength = contract.context.running.value ?? contract.context.length.value ?? 0

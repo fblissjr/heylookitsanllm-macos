@@ -1972,6 +1972,61 @@ public struct HeylookConfig: Codable, Sendable, Equatable {
         return parentDir
     }
 
+    /// Reads compiled `EmbeddingGemma2TextANE.mlmodelc/metadata.json` (multi-function or single-function)
+    /// to derive the maximum static sequence bucket (e.g., `2048`) without depending on `HeylookEmbeddings`.
+    private static func compiledANETextMaxSequence(in bundleDir: URL) -> Int? {
+        let candidates = [
+            bundleDir.appendingPathComponent("coreml/EmbeddingGemma2TextANE.mlmodelc/metadata.json"),
+            bundleDir.appendingPathComponent("EmbeddingGemma2TextANE.mlmodelc/metadata.json"),
+        ]
+        guard let metaURL = candidates.first(where: { FileManager.default.fileExists(atPath: $0.path) }),
+              let data = try? Data(contentsOf: metaURL),
+              let raw = try? JSONSerialization.jsonObject(with: data)
+        else {
+            return nil
+        }
+        let entries: [[String: Any]]
+        if let arr = raw as? [[String: Any]] {
+            entries = arr
+        } else if let dict = raw as? [String: Any] {
+            entries = [dict]
+        } else {
+            return nil
+        }
+
+        var maxSeq: Int?
+        func inspectSchema(_ schema: [[String: Any]]) {
+            for input in schema where (input["name"] as? String) == "packed_input" {
+                if let enumStr = input["enumeratedShapes"] as? String,
+                   let enumData = enumStr.data(using: .utf8),
+                   let shapes = try? JSONSerialization.jsonObject(with: enumData) as? [[Int]] {
+                    for shape in shapes where shape.count >= 2 && shape[1] > 0 {
+                        maxSeq = max(maxSeq ?? 0, shape[1])
+                    }
+                }
+                if let shapeStr = input["shape"] as? String,
+                   let shapeData = shapeStr.data(using: .utf8),
+                   let shape = try? JSONSerialization.jsonObject(with: shapeData) as? [Int],
+                   shape.count >= 2, shape[1] > 0 {
+                    maxSeq = max(maxSeq ?? 0, shape[1])
+                }
+            }
+        }
+        for entry in entries {
+            if let fns = entry["functions"] as? [[String: Any]] {
+                for fn in fns {
+                    if let schema = fn["inputSchema"] as? [[String: Any]] {
+                        inspectSchema(schema)
+                    }
+                }
+            }
+            if let schema = entry["inputSchema"] as? [[String: Any]] {
+                inspectSchema(schema)
+            }
+        }
+        return maxSeq
+    }
+
     /// Inspects a Core AI bundle directory for `speech_recognizer` metadata (`parakeet_tdt` / `whisper`)
     /// or legacy Whisper `encoder.aimodel` + `decoder.aimodel` assets.
     public static func inspectSpeechRecognizerArchitecture(in bundleDir: URL) -> String? {
@@ -2076,7 +2131,22 @@ public struct HeylookConfig: Codable, Sendable, Equatable {
         let coreAIMaxCtx = (coreAIMeta?["maxContextLength"] as? Int)
             ?? (coreAIMeta?["max_context_length"] as? Int)
             ?? ((coreAIMeta?["language"] as? [String: Any])?["max_context_length"] as? Int)
+        let embeddingMaxSeq: Int? = if isEmbedding {
+            if provider == .coreai, let aneMax = Self.compiledANETextMaxSequence(in: candidateDir) {
+                aneMax
+            } else if let sbJSON = loadJSONDictionary(at: candidateDir.appendingPathComponent("sentence_bert_config.json")),
+                      let maxSeq = (sbJSON["max_seq_length"] as? NSNumber)?.intValue, maxSeq > 0 {
+                maxSeq
+            } else if configModelType == "embedding_gemma2" {
+                8192
+            } else {
+                nil
+            }
+        } else {
+            nil
+        }
         let ctxValue = sidecar?.ctxSize
+            ?? embeddingMaxSeq
             ?? (configJSON?["max_position_embeddings"] as? Int)
             ?? ((configJSON?["text_config"] as? [String: Any])?["max_position_embeddings"] as? Int)
             ?? coreAIMaxCtx
@@ -2509,7 +2579,7 @@ public struct HeylookConfig: Codable, Sendable, Equatable {
 
         var capabilities: [String] = []
         if isEmbedding {
-            capabilities.append("embeddings")
+            capabilities.append("embedding")
         } else if description.isSpeechRecognizer {
             capabilities.append("transcription")
         } else {

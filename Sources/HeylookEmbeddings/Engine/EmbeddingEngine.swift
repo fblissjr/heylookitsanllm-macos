@@ -9,11 +9,11 @@ public enum EmbeddingTask: String, Codable, CaseIterable, Sendable {
     case retrievalQuery = "Retrieval-query"
     case retrievalDocument = "Retrieval-document"
     case questionAnswering = "QuestionAnswering"
-    case factVerification = "FactVerification"
+    case factVerification = "FactChecking"
     case sts = "STS"
     case clustering = "Clustering"
     case classification = "Classification"
-    case codeRetrieval = "InstructionRetrieval"
+    case codeRetrieval = "CodeRetrieval"
     case none = ""
 
     public var promptName: String? {
@@ -815,7 +815,9 @@ public actor HeylookMLXEngine: EmbeddingEngine {
         let mediaBytes = (limitsDict["media_bytes"] as? [String: Int]) ?? EmbeddingRequestLimits.mediaBytesByKind
         let maxMediaBytes = (limitsDict["request_media_bytes"] as? Int) ?? Self.defaultMaxRequestMediaBytes
         let videoWin = emb["video_windows"] as? [String: Any] ?? [:]
-        let winSec = (videoWin["default_seconds"] as? Double)
+        let winSec = (videoWin["max_seconds"] as? Double)
+            ?? (videoWin["max_seconds"] as? Int).map(Double.init)
+            ?? (videoWin["default_seconds"] as? Double)
             ?? Double((videoWin["default_seconds"] as? Int) ?? 32)
         let samplingModes = (videoWin["sampling"] as? [String]) ?? ["fps", "content"]
         let prompts = (emb["prompts"] as? [String: String]) ?? [:]
@@ -876,6 +878,7 @@ public actor HeylookMLXEngine: EmbeddingEngine {
         let wireItems: [[String: Any]] = try inputs.enumerated().map { itemIndex, item in
             let hasText = item.hasNonWhitespaceText
             let resolvedWindows = try item.resolvedVideoWindows(itemIndex: itemIndex)
+            let resolvedAudioWindows = try item.resolvedAudioWindows(itemIndex: itemIndex)
             let isDocumentWithTitle = !item.usesExplicitPromptName
                 && hasText
                 && (item.task == .document || item.task == .retrievalDocument)
@@ -907,9 +910,21 @@ public actor HeylookMLXEngine: EmbeddingEngine {
                         if let secs = opts.seconds {
                             winPayload["seconds"] = secs
                         }
+                        if let stride = opts.stride {
+                            winPayload["stride"] = stride
+                        }
                         block["windows"] = winPayload
                     } else if kind == .video && windowSampling != .off {
                         block["windows"] = ["sampling": windowSampling.rawValue]
+                    } else if kind == .audio, let opts = resolvedAudioWindows {
+                        var winPayload: [String: Any] = [:]
+                        if let secs = opts.seconds {
+                            winPayload["seconds"] = secs
+                        }
+                        if let stride = opts.stride {
+                            winPayload["stride"] = stride
+                        }
+                        block["windows"] = winPayload
                     }
                     return block
                 }
@@ -930,8 +945,8 @@ public actor HeylookMLXEngine: EmbeddingEngine {
             "dimensions": dimensions ?? nativeDimensions,
             "input": wireItems,
         ]
-        if let dimensions {
-            body["dimensions"] = dimensions
+        if let visionTokens = inputs.compactMap(\.visionTokens).first {
+            body["vision_tokens"] = visionTokens
         }
 
         var request = URLRequest(url: endpoint)

@@ -213,7 +213,9 @@ public actor RemoteHeylookProvider: InferenceProvider {
                 effect: .reload
             ),
             supportsEmbeddings: ProvenanceField(
-                value: contract.embedding != nil || capabilities.contains("embeddings"),
+                value: contract.embedding != nil
+                    || capabilities.contains("embedding")
+                    || capabilities.contains("embeddings"),
                 provenance: .observed,
                 effect: .reload
             ),

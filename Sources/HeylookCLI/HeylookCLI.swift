@@ -208,8 +208,23 @@ struct HeylookCLI {
     }
 
     static func runSearch(args: [String]) async {
-        let queryParts = args.filter { !$0.hasPrefix("--") }
-        let query = queryParts.first ?? "Apple Neural Engine co-residency"
+        let valueFlags: Set<String> = ["--dim", "--task", "--media", "--db", "--compute", "--model", "--limit"]
+        var queryParts: [String] = []
+        var i = 0
+        while i < args.count {
+            let arg = args[i]
+            if valueFlags.contains(arg) {
+                i += 2
+                continue
+            }
+            if arg.hasPrefix("--") {
+                i += 1
+                continue
+            }
+            queryParts.append(arg)
+            i += 1
+        }
+        let query = queryParts.isEmpty ? "Apple Neural Engine co-residency" : queryParts.joined(separator: " ")
         var dim = 768
         if let dimFlagIdx = args.firstIndex(of: "--dim"), dimFlagIdx + 1 < args.count,
            let parsedDim = Int(args[dimFlagIdx + 1]) {
