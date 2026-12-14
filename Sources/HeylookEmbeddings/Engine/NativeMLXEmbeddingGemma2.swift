@@ -1429,7 +1429,6 @@ public actor HybridLocalEmbeddingEngine: EmbeddingEngine {
 
         var tokenIDs: [Int] = [pieceTokenizer.bosTokenID]
         var softTokens: [Float] = []
-        var didPrependPrompt = false
         var tempURLs: [URL] = []
         defer {
             for tmp in tempURLs {
@@ -1459,35 +1458,33 @@ public actor HybridLocalEmbeddingEngine: EmbeddingEngine {
             }
         }
 
-        if !promptPrefix.isEmpty && !item.hasNonWhitespaceText {
-            didPrependPrompt = true
-            tokenIDs.append(contentsOf: pieceTokenizer.encode(promptPrefix))
+        let leadingTextHasTaskPrefix: Bool = {
+            if case .text(let first) = item.parts.first {
+                return first.hasPrefix("task:") || first.hasPrefix("title:")
+            }
+            return false
+        }()
+        var pendingText = (!promptPrefix.isEmpty && !leadingTextHasTaskPrefix) ? promptPrefix : ""
+        func flushPendingText() throws {
+            guard !pendingText.isEmpty else { return }
+            let encodedPieces = pieceTokenizer.encode(pendingText)
+            if hasMediaParts && encodedPieces.contains(where: mediaPlaceholderIDs.contains) {
+                throw EmbeddingValidationError.invalidInput(
+                    statusCode: 400,
+                    detail: "input[\(itemIndex)]: text next to media must not contain placeholder tokens"
+                )
+            }
+            tokenIDs.append(contentsOf: encodedPieces)
+            pendingText = ""
         }
 
         for part in item.parts {
             switch part {
             case .text(let s):
-                let formatted: String
-                if !didPrependPrompt && !promptPrefix.isEmpty {
-                    didPrependPrompt = true
-                    formatted = (s.hasPrefix("task:") || s.hasPrefix("title:"))
-                        ? s
-                        : (promptPrefix + s)
-                } else {
-                    formatted = s
-                }
-                if !formatted.isEmpty {
-                    let encodedPieces = pieceTokenizer.encode(formatted)
-                    if hasMediaParts && encodedPieces.contains(where: mediaPlaceholderIDs.contains) {
-                        throw EmbeddingValidationError.invalidInput(
-                            statusCode: 400,
-                            detail: "input[\(itemIndex)]: text next to media must not contain placeholder tokens"
-                        )
-                    }
-                    tokenIDs.append(contentsOf: encodedPieces)
-                }
+                pendingText += s
 
             case let .media(kind, mimeType, data, url, _):
+                try flushPendingText()
                 if kind == .audio {
                     let pcm: [Float]
                     if let url {
@@ -1576,6 +1573,7 @@ public actor HybridLocalEmbeddingEngine: EmbeddingEngine {
                 }
             }
         }
+        try flushPendingText()
         tokenIDs.append(pieceTokenizer.eosTokenID)
         if tokenIDs.count > effectiveMaxInputTokens {
             throw EmbeddingValidationError.invalidInput(
@@ -2393,7 +2391,6 @@ public actor MLXSwiftLMEmbeddingGemma2Engine: EmbeddingEngine {
         var segments: [SegmentKind] = []
         var softTokenArrays: [MLXArray] = []
         var pendingText = ""
-        var didPrepend = false
 
         func flushText() {
             if !pendingText.isEmpty {
@@ -2402,20 +2399,23 @@ public actor MLXSwiftLMEmbeddingGemma2Engine: EmbeddingEngine {
             }
         }
 
-        if !prep.promptPrefix.isEmpty && !prep.item.hasNonWhitespaceText {
-            didPrepend = true
+        // Match EmbeddingGemma 2 chat_template.jinja: system prompt_name prefix
+        // always precedes all user content (whether media-first or text-first),
+        // concatenating contiguously with leading text before BPE tokenization.
+        let leadingTextHasTaskPrefix: Bool = {
+            if case .text(let firstText) = prep.resolvedParts.first {
+                return firstText.hasPrefix("task:") || firstText.hasPrefix("title:")
+            }
+            return false
+        }()
+        if !prep.promptPrefix.isEmpty && !leadingTextHasTaskPrefix {
             pendingText += prep.promptPrefix
         }
 
         for part in prep.resolvedParts {
             switch part {
             case .text(let s):
-                if !didPrepend && !prep.promptPrefix.isEmpty {
-                    didPrepend = true
-                    pendingText += (s.hasPrefix("task:") || s.hasPrefix("title:")) ? s : (prep.promptPrefix + s)
-                } else {
-                    pendingText += s
-                }
+                pendingText += s
 
             case .image(let imageURL):
                 flushText()
@@ -2625,7 +2625,7 @@ public actor MLXSwiftLMEmbeddingGemma2Engine: EmbeddingEngine {
     ) async throws -> (vector: [Float], tokens: Int) {
         var tokenIDs: [Int] = [bosID]
         var softTokens: [Float] = []
-        var didPrependPrompt = false
+        var pendingText = ""
         let mediaPlaceholderIDs: Set<Int> = [
             descriptor.imageTokenID,
             descriptor.videoTokenID,
@@ -2645,35 +2645,38 @@ public actor MLXSwiftLMEmbeddingGemma2Engine: EmbeddingEngine {
             }
         }
 
-        if !prep.promptPrefix.isEmpty && !prep.item.hasNonWhitespaceText {
-            didPrependPrompt = true
-            tokenIDs.append(contentsOf: tokenizer.encode(text: prep.promptPrefix, addSpecialTokens: false))
+        func flushPendingText() throws {
+            guard !pendingText.isEmpty else { return }
+            let encodedText = tokenizer.encode(text: pendingText, addSpecialTokens: false)
+            pendingText = ""
+            if hasMedia && encodedText.contains(where: mediaPlaceholderIDs.contains) {
+                throw EmbeddingValidationError.invalidInput(
+                    statusCode: 400,
+                    detail: "input[\(prep.index)]: text next to media must not contain placeholder tokens"
+                )
+            }
+            tokenIDs.append(contentsOf: encodedText)
+        }
+
+        // Match EmbeddingGemma 2 chat_template.jinja: system prompt_name prefix
+        // always precedes all user content (including media-first [image, text]).
+        let leadingTextHasTaskPrefix: Bool = {
+            if case .text(let firstText) = prep.resolvedParts.first {
+                return firstText.hasPrefix("task:") || firstText.hasPrefix("title:")
+            }
+            return false
+        }()
+        if !prep.promptPrefix.isEmpty && !leadingTextHasTaskPrefix {
+            pendingText += prep.promptPrefix
         }
 
         for part in prep.resolvedParts {
             switch part {
             case .text(let rawText):
-                let formatted: String
-                if !didPrependPrompt && !prep.promptPrefix.isEmpty {
-                    didPrependPrompt = true
-                    formatted = (rawText.hasPrefix("task:") || rawText.hasPrefix("title:"))
-                        ? rawText
-                        : (prep.promptPrefix + rawText)
-                } else {
-                    formatted = rawText
-                }
-                if !formatted.isEmpty {
-                    let encodedText = tokenizer.encode(text: formatted, addSpecialTokens: false)
-                    if hasMedia && encodedText.contains(where: mediaPlaceholderIDs.contains) {
-                        throw EmbeddingValidationError.invalidInput(
-                            statusCode: 400,
-                            detail: "input[\(prep.index)]: text next to media must not contain placeholder tokens"
-                        )
-                    }
-                    tokenIDs.append(contentsOf: encodedText)
-                }
+                pendingText += rawText
 
             case .image(let imageURL):
+                try flushPendingText()
                 guard let imgPrep = ANECoreMLRuntime.prepareImagePixels(
                           from: imageURL,
                           forVideoBudget: false,
@@ -2696,6 +2699,7 @@ public actor MLXSwiftLMEmbeddingGemma2Engine: EmbeddingEngine {
                 softTokens.append(contentsOf: encoded.softTokens)
 
             case .audio(let audioURL):
+                try flushPendingText()
                 let pcm = try await ArtifactProcessor.decodeMonoPCM(for: audioURL)
                 guard let mel = ANECoreMLRuntime.computeAudioLogMel(pcmSamples: pcm, padToSSCPStride: true),
                       let encoded = try await aneRuntime.encodeAudio(
@@ -2714,6 +2718,7 @@ public actor MLXSwiftLMEmbeddingGemma2Engine: EmbeddingEngine {
                 softTokens.append(contentsOf: encoded.softTokens)
 
             case .video(let videoURL):
+                try flushPendingText()
                 guard let metadata = try await ArtifactProcessor.inspectVideoMetadata(for: videoURL) else {
                     throw EmbeddingValidationError.invalidInput(
                         statusCode: 400,
@@ -2757,6 +2762,7 @@ public actor MLXSwiftLMEmbeddingGemma2Engine: EmbeddingEngine {
                 }
             }
         }
+        try flushPendingText()
         tokenIDs.append(eosID)
         if tokenIDs.count > effectiveMaxInputTokens {
             throw EmbeddingValidationError.invalidInput(
@@ -3343,21 +3349,27 @@ public actor MLXSwiftLMEmbeddingGemma2Engine: EmbeddingEngine {
         tokenizer: any MLXLMCommon.Tokenizer
     ) async -> Int {
         var total = 2
-        if !prep.promptPrefix.isEmpty && !prep.item.hasNonWhitespaceText {
-            total += tokenizer.encode(text: prep.promptPrefix, addSpecialTokens: false).count
+        let leadingTextHasTaskPrefix: Bool = {
+            if case .text(let first) = prep.resolvedParts.first {
+                return first.hasPrefix("task:") || first.hasPrefix("title:")
+            }
+            return false
+        }()
+        var pendingText = (!prep.promptPrefix.isEmpty && !leadingTextHasTaskPrefix) ? prep.promptPrefix : ""
+        func flushPending() {
+            guard !pendingText.isEmpty else { return }
+            total += tokenizer.encode(text: pendingText, addSpecialTokens: false).count
+            pendingText = ""
         }
-        var didPrepend = false
         for part in prep.resolvedParts {
             switch part {
             case .text(let s):
-                let t = (!didPrepend && !prep.promptPrefix.isEmpty && !s.hasPrefix("task:") && !s.hasPrefix("title:"))
-                    ? (prep.promptPrefix + s)
-                    : s
-                didPrepend = true
-                total += tokenizer.encode(text: t, addSpecialTokens: false).count
+                pendingText += s
             case .image:
+                flushPending()
                 total += 2 + descriptor.imageMaxSoftTokens
             case .video(let url):
+                flushPending()
                 if let md = try? await ArtifactProcessor.inspectVideoMetadata(for: url) {
                     let count = WindowPlanner.uniformSampleTimes(
                         duration: md.duration,
@@ -3370,6 +3382,7 @@ public actor MLXSwiftLMEmbeddingGemma2Engine: EmbeddingEngine {
                     total += 2 + descriptor.videoMaxSoftTokens
                 }
             case .audio(let url):
+                flushPending()
                 if let pcm = try? await ArtifactProcessor.decodeMonoPCM(for: url) {
                     let rawFrames = ANECoreMLRuntime.audioMelFrameCount(
                         forSampleCount: pcm.count,
@@ -3382,6 +3395,7 @@ public actor MLXSwiftLMEmbeddingGemma2Engine: EmbeddingEngine {
                 }
             }
         }
+        flushPending()
         return min(total, descriptor.maxInputTokens)
     }
 

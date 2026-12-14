@@ -275,26 +275,27 @@ public actor GGUFEmbeddingEngine: EmbeddingEngine {
             var plainTextBuffer = ""
             var hasMedia = false
 
-            if !prompt.prefix.isEmpty && !item.hasNonWhitespaceText {
-                contentBlocks.append(["type": "text", "text": prompt.prefix])
-                plainTextBuffer += prompt.prefix
+            let leadingTextHasTaskPrefix: Bool = {
+                if case .text(let first) = item.parts.first {
+                    return first.hasPrefix("task:") || first.hasPrefix("title:")
+                }
+                return false
+            }()
+            var pendingText = (!prompt.prefix.isEmpty && !leadingTextHasTaskPrefix) ? prompt.prefix : ""
+            func flushPendingText() {
+                guard !pendingText.isEmpty else { return }
+                contentBlocks.append(["type": "text", "text": pendingText])
+                plainTextBuffer += pendingText
+                pendingText = ""
             }
 
-            var didApplyPrompt = false
             for part in item.parts {
                 switch part {
                 case .text(let s):
-                    let finalText: String
-                    if !didApplyPrompt && !prompt.prefix.isEmpty {
-                        didApplyPrompt = true
-                        finalText = (s.hasPrefix("task:") || s.hasPrefix("title:")) ? s : (prompt.prefix + s)
-                    } else {
-                        finalText = s
-                    }
-                    contentBlocks.append(["type": "text", "text": finalText])
-                    plainTextBuffer += finalText
+                    pendingText += s
 
                 case let .media(kind, mimeType, _, _, _):
+                    flushPendingText()
                     hasMedia = true
                     let rawData = try part.resolvedData()
                     let uri = "data:\(mimeType);base64,\(rawData.base64EncodedString())"
@@ -316,6 +317,7 @@ public actor GGUFEmbeddingEngine: EmbeddingEngine {
                     }
                 }
             }
+            flushPendingText()
 
             let response = try await postEmbeddingRequest(
                 baseURL: baseURL,
