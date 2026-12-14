@@ -13,6 +13,41 @@ export HEYLOOK_ENABLE_COREAI="${HEYLOOK_ENABLE_COREAI:-0}"
 
 cd "${REPO_ROOT}"
 
+# The package has a test target, so Xcode's auto-generated schemes compile every
+# target (dependencies too) with code coverage even for a plain `xcodebuild build`:
+# the binaries carry LLVM profiling counters and write default.profraw into their
+# working directory on exit. `-enableCodeCoverage NO` is refused outside `test` and
+# CLANG_ENABLE_CODE_COVERAGE=NO has no effect; CLANG_COVERAGE_MAPPING=NO is the
+# switch. The test action keeps coverage. To build instrumented on purpose, pass
+# CLANG_COVERAGE_MAPPING=YES (a later setting wins), which also skips the check.
+NO_COVERAGE=(CLANG_COVERAGE_MAPPING=NO)
+
+coverage_requested() {
+  local arg
+  for arg in "$@"; do
+    [[ "${arg}" == "CLANG_COVERAGE_MAPPING=YES" ]] && return 0
+  done
+  return 1
+}
+
+# LLVM profiling/coverage section names in a binary; empty when it is clean or missing.
+instrumentation_sections() {
+  otool -l "$1" 2>/dev/null | awk '/sectname __llvm_(prf|cov)/ {print $2}' | sort -u | tr '\n' ' ' || true
+}
+
+require_not_instrumented() {
+  local bin sections
+  for bin in "$@"; do
+    [[ -x "${bin}" ]] || continue
+    sections="$(instrumentation_sections "${bin}")"
+    if [[ -n "${sections}" ]]; then
+      echo "error: ${bin} carries coverage instrumentation (${sections% })." >&2
+      echo "       Xcode turned coverage on despite CLANG_COVERAGE_MAPPING=NO; see NO_COVERAGE in this script." >&2
+      exit 1
+    fi
+  done
+}
+
 find_products_dir() {
   local dir
   dir="$(ls -td "${HOME}"/Library/Developer/Xcode/DerivedData/heylookitsanllm-macos-*/Build/Products/Debug 2>/dev/null | head -n 1 || true)"
@@ -144,14 +179,19 @@ case "${ACTION}" in
       -destination 'platform=macOS,arch=arm64' \
       -skipPackagePluginValidation \
       -skipMacroValidation \
+      "${NO_COVERAGE[@]}" \
       "$@"
     xcodebuild build \
       -scheme heylook-cli \
       -destination 'platform=macOS,arch=arm64' \
       -skipPackagePluginValidation \
       -skipMacroValidation \
+      "${NO_COVERAGE[@]}" \
       "$@"
     PRODUCTS_DIR="$(find_products_dir)"
+    if ! coverage_requested "$@"; then
+      require_not_instrumented "${PRODUCTS_DIR}/heylook-app" "${PRODUCTS_DIR}/heylook-cli"
+    fi
     if [[ -x "${PRODUCTS_DIR}/heylook-app" ]]; then
       assemble_app_bundle "${PRODUCTS_DIR}" >/dev/null
     fi
@@ -167,9 +207,10 @@ case "${ACTION}" in
     ;;
   cli)
     PRODUCTS_DIR="$(find_products_dir)"
-    if needs_build "${PRODUCTS_DIR}/heylook-cli"; then
-      xcodebuild build -scheme heylook-cli -destination 'platform=macOS,arch=arm64' -skipPackagePluginValidation -skipMacroValidation
+    if needs_build "${PRODUCTS_DIR}/heylook-cli" || [[ -n "$(instrumentation_sections "${PRODUCTS_DIR}/heylook-cli")" ]]; then
+      xcodebuild build -scheme heylook-cli -destination 'platform=macOS,arch=arm64' -skipPackagePluginValidation -skipMacroValidation "${NO_COVERAGE[@]}"
       PRODUCTS_DIR="$(find_products_dir)"
+      require_not_instrumented "${PRODUCTS_DIR}/heylook-cli"
     fi
     exec "${PRODUCTS_DIR}/heylook-cli" "$@"
     ;;

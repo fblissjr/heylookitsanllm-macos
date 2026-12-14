@@ -151,7 +151,15 @@ ACTIVE_SDK_VER="$(xcodebuild -version -sdk macosx SDKVersion 2>/dev/null || echo
 if [[ "$FORCE_DOWNLOADS" -eq 0 ]] && xcodebuild -showComponent metaltoolchain 2>/dev/null | grep -q '^Status: installed'; then
     echo "    ✓ Metal Toolchain already installed for Xcode $ACTIVE_SDK_VER (pass --force-downloads to re-download)."
 else
-    run_cmd xcodebuild -downloadComponent metaltoolchain
+    # Pin to the active Xcode's build: an unpinned download can install the
+    # toolchain for another Xcode build, which the active Xcode then still
+    # reports as missing.
+    XCODE_BUILD="$(xcodebuild -version 2>/dev/null | awk '/Build version/ {print $3}' || true)"
+    if [[ -n "$XCODE_BUILD" ]]; then
+        run_cmd xcodebuild -downloadComponent MetalToolchain -buildVersion "$XCODE_BUILD"
+    else
+        echo "    ! Could not read the Xcode build from 'xcodebuild -version'; fix that, then rerun." >&2
+    fi
 fi
 
 if [[ "$SKIP_SIM" -eq 0 ]]; then
