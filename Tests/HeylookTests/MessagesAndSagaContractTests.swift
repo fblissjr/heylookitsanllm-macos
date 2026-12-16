@@ -880,4 +880,47 @@ struct MessagesAndSagaContractTests {
         #expect(tracker.isWarm == false)
         #expect(tracker.cachedTurnCount == 0)
     }
+
+    @Test("RemoteMediaFetcher blocks non-public SSRF targets and accepts global IP literals")
+    func testRemoteMediaFetcherSSRFValidation() throws {
+        let blockedURLs = [
+            "http://127.0.0.1:8000/v1/models",
+            "http://localhost:8000/v1/models",
+            "http://10.0.0.1/secret.png",
+            "http://172.16.0.1/secret.png",
+            "http://192.168.1.1/secret.png",
+            "http://100.64.0.1/tailnet.png",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[::1]:8000/v1/models",
+            "http://[fe80::1]/link-local.png",
+            "http://[fc00::1]/ula.png",
+            "http://[::ffff:127.0.0.1]/mapped.png",
+            "file:///etc/passwd",
+            "https://user:pass@1.1.1.1/auth.png",
+        ]
+        for raw in blockedURLs {
+            let url = try #require(URL(string: raw))
+            #expect(throws: Error.self) {
+                try RemoteMediaFetcher.validatePublicURL(url)
+            }
+        }
+
+        let allowedURLs = [
+            "https://1.1.1.1/image.png",
+            "https://[2606:4700:4700::1111]/image.png",
+        ]
+        for raw in allowedURLs {
+            let url = try #require(URL(string: raw))
+            try RemoteMediaFetcher.validatePublicURL(url)
+        }
+    }
+
+    @Test("RequestMiddleware.hostOnly rejects malformed bracketed IPv6 Host suffixes")
+    func testMalformedBracketedIPv6HostRejected() {
+        #expect(RequestMiddleware.isAllowedHostHeader("[::1]", allowedHosts: []) == true)
+        #expect(RequestMiddleware.isAllowedHostHeader("[::1]:8000", allowedHosts: []) == true)
+        #expect(RequestMiddleware.isAllowedHostHeader("[::1]evil.example", allowedHosts: []) == false)
+        #expect(RequestMiddleware.isAllowedHostHeader("[::1]:notaport", allowedHosts: []) == false)
+        #expect(RequestMiddleware.isAllowedHostHeader("[::1]:99999", allowedHosts: []) == false)
+    }
 }

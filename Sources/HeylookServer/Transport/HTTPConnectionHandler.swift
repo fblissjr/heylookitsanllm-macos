@@ -6,6 +6,9 @@ import Network
 /// true Keep-Alive connection reuse loops, and peer-disconnect `StreamCancellationSignal`
 /// propagation without CORS preflight hacks.
 public enum HTTPConnectionHandler {
+    /// Upper bound on buffered bytes per in-flight HTTP request (128 MiB) to prevent OOM DoS.
+    public static let maxBufferedRequestBytes = 128 * 1024 * 1024
+
     public struct ParsedHTTPRequest: Sendable {
         public let method: String
         public let path: String
@@ -177,19 +180,26 @@ public enum HTTPConnectionHandler {
     internal actor ConnectionBufferActor {
         private var buffer = Data()
         private var eof = false
+        private var overflowed = false
         private var waiters: [CheckedContinuation<Void, Never>] = []
         private var activeCancelSignal: StreamCancellationSignal?
 
         func setActiveCancelSignal(_ signal: StreamCancellationSignal?) {
             activeCancelSignal = signal
-            if eof {
+            if eof || overflowed {
                 signal?.cancel()
             }
         }
 
         func append(_ data: Data, isComplete: Bool, hadError: Bool) {
-            if !data.isEmpty {
-                buffer.append(data)
+            if !overflowed && !data.isEmpty {
+                if buffer.count + data.count > HTTPConnectionHandler.maxBufferedRequestBytes {
+                    overflowed = true
+                    buffer.removeAll(keepingCapacity: false)
+                    activeCancelSignal?.cancel()
+                } else {
+                    buffer.append(data)
+                }
             }
             if isComplete || hadError {
                 eof = true
@@ -202,20 +212,23 @@ public enum HTTPConnectionHandler {
             }
         }
 
-        func nextRequest() async -> (request: ParsedHTTPRequest?, remainingAfterEOF: Data?) {
+        func nextRequest() async -> (request: ParsedHTTPRequest?, remainingAfterEOF: Data?, overflowed: Bool) {
             while true {
+                if overflowed {
+                    return (nil, nil, true)
+                }
                 if let parsed = parseNextRequest(from: buffer) {
                     // Re-normalize slice `startIndex` to 0 for subsequent Keep-Alive frame parsing.
                     buffer = Data(buffer.dropFirst(parsed.consumedBytes))
-                    return (parsed, nil)
+                    return (parsed, nil, false)
                 }
                 if eof {
                     if !buffer.isEmpty {
                         let tail = buffer
                         buffer.removeAll(keepingCapacity: false)
-                        return (nil, tail)
+                        return (nil, tail, false)
                     }
-                    return (nil, nil)
+                    return (nil, nil, false)
                 }
                 await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
                     waiters.append(cont)
@@ -271,6 +284,16 @@ public enum HTTPConnectionHandler {
     ) async {
         while true {
             let next = await bufferActor.nextRequest()
+            if next.overflowed {
+                let err = HeylookHTTPResponse.error(
+                    status: 413,
+                    type: "invalid_request_error",
+                    message: "Request payload exceeds maximum server buffer limit"
+                )
+                await sendData(serializeHTTPResponse(err), on: connection, cancelSignal: StreamCancellationSignal())
+                connection.cancel()
+                return
+            }
             if let tail = next.remainingAfterEOF {
                 let signal = StreamCancellationSignal()
                 await bufferActor.setActiveCancelSignal(signal)

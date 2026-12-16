@@ -1096,9 +1096,14 @@ public actor WorkbenchService: WorkbenchBackend {
         return error
     }
 
+    public static let maxTranscriptionAudioBytes: Int = 50 * 1024 * 1024
+
     public func transcribeAudio(_ request: AudioTranscriptionRequest, requestID: String) async throws -> [String: JSONValue] {
         guard let wavData = Data(base64Encoded: request.audioBase64), !wavData.isEmpty else {
             throw WorkbenchError.badRequest("audio_base64 must be non-empty valid base64 WAV audio")
+        }
+        guard wavData.count <= Self.maxTranscriptionAudioBytes else {
+            throw WorkbenchError.unprocessable(message: "audio_base64 exceeds 50 MiB limit")
         }
         let execID = registry.register(
             requestID: requestID,
@@ -1155,18 +1160,49 @@ public actor WorkbenchService: WorkbenchBackend {
         guard let wavData = Data(base64Encoded: request.audioBase64), !wavData.isEmpty else {
             throw WorkbenchError.badRequest("audio_base64 must be non-empty valid base64 WAV audio")
         }
+        guard wavData.count <= Self.maxTranscriptionAudioBytes else {
+            throw WorkbenchError.unprocessable(message: "audio_base64 exceeds 50 MiB limit")
+        }
         guard (try? store.getConversationDetail(id: conversationID)) != nil else {
             throw WorkbenchError.notFound("Conversation '\(conversationID)' not found")
         }
+        if cancellationSignal.isCancelled {
+            throw WorkbenchError.conflict(code: "cancelled", message: "Voice generation '\(requestID)' was cancelled")
+        }
+        let asrExecID = registry.register(
+            requestID: requestID,
+            conversationID: conversationID,
+            modelID: request.asrModel ?? "asr"
+        )
+        let schedulerRef = self.scheduler
+        let langHint = request.languageHint ?? "en"
+        let preferredASR = request.asrModel
+        let asrTask = Task<ANESpeechTranscriptionResult, Error> {
+            try Task.checkCancellation()
+            let res = try await schedulerRef.transcribeVoice(
+                wavData: wavData,
+                languageHint: langHint,
+                preferredASRModelID: preferredASR
+            )
+            try Task.checkCancellation()
+            return res
+        }
+        registry.addCancelHandler(for: requestID, executionID: asrExecID) {
+            asrTask.cancel()
+        }
         let asr: ANESpeechTranscriptionResult
         do {
-            asr = try await scheduler.transcribeVoice(
-                wavData: wavData,
-                languageHint: request.languageHint ?? "en",
-                preferredASRModelID: request.asrModel
-            )
+            asr = try await asrTask.value
+        } catch is CancellationError {
+            registry.finish(requestID: requestID, executionID: asrExecID)
+            throw WorkbenchError.conflict(code: "cancelled", message: "Voice generation '\(requestID)' was cancelled")
         } catch {
+            registry.finish(requestID: requestID, executionID: asrExecID)
             throw Self.mapASRError(error)
+        }
+        registry.finish(requestID: requestID, executionID: asrExecID)
+        if cancellationSignal.isCancelled || registry.state(for: requestID).isAborted {
+            throw WorkbenchError.conflict(code: "cancelled", message: "Voice generation '\(requestID)' was cancelled")
         }
 
         let transcript = asr.text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1292,6 +1328,10 @@ public actor WorkbenchService: WorkbenchBackend {
                         }
                         itemAudioWindowOpts = explicitAudioWin
                     }
+                    let capBytes = (m.kind == "video")
+                        ? EmbeddingRequestLimits.maxVideoBytes
+                        : EmbeddingRequestLimits.maxImageOrAudioBytes
+                    let remainingRequestBytes = max(0, EmbeddingRequestLimits.maxRequestMediaBytes - totalRequestMediaBytes)
                     let rawBytes: Data
                     if !m.dataBase64.isEmpty {
                         guard let decoded = Data(base64Encoded: m.dataBase64) else {
@@ -1300,18 +1340,17 @@ public actor WorkbenchService: WorkbenchBackend {
                         rawBytes = decoded
                     } else if let urlStr = m.url, let url = URL(string: urlStr),
                               let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" {
-                        let (fetched, resp) = try await URLSession.shared.data(from: url)
-                        if let httpResp = resp as? HTTPURLResponse, !(200...299).contains(httpResp.statusCode) {
-                            throw WorkbenchError.badRequest("input[\(idx)]: failed to fetch media URL (HTTP \(httpResp.statusCode))")
-                        }
-                        rawBytes = fetched
+                        let streamBudget = min(capBytes, remainingRequestBytes)
+                        rawBytes = try await RemoteMediaFetcher.fetch(
+                            url: url,
+                            maxBytes: streamBudget,
+                            itemIndex: idx,
+                            kind: m.kind
+                        )
                     } else {
                         throw WorkbenchError.badRequest("input[\(idx)]: media source must provide base64 data or http(s) url")
                     }
 
-                    let capBytes = (m.kind == "video")
-                        ? EmbeddingRequestLimits.maxVideoBytes
-                        : EmbeddingRequestLimits.maxImageOrAudioBytes
                     guard rawBytes.count <= capBytes else {
                         throw WorkbenchError.unprocessable(
                             message: "input[\(idx)]: \(m.kind) payload exceeds \(capBytes / (1024 * 1024)) MiB limit"

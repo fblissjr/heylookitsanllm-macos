@@ -214,9 +214,29 @@ public actor CohereCoreMLSpeechModel {
             }
         }
 
-        let encoderURL = bundleURL.appendingPathComponent(encoderRel)
-        let decoderURL = bundleURL.appendingPathComponent(decoderRel)
-        let vocabURL = bundleURL.appendingPathComponent(vocabRel)
+        let canonicalBundleDir = bundleURL.resolvingSymlinksInPath()
+        let canonicalBundlePrefix = canonicalBundleDir.path.hasSuffix("/")
+            ? canonicalBundleDir.path
+            : canonicalBundleDir.path + "/"
+
+        func resolveContainedAsset(_ relativePath: String, label: String) throws -> URL {
+            let trimmed = relativePath.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty,
+                  !trimmed.hasPrefix("/"),
+                  !trimmed.hasPrefix("~"),
+                  !trimmed.split(separator: "/").contains("..") else {
+                throw LoadError.missingAsset("Invalid \(label) asset path '\(relativePath)' outside bundle directory")
+            }
+            let candidate = canonicalBundleDir.appendingPathComponent(trimmed).resolvingSymlinksInPath()
+            guard candidate.path.hasPrefix(canonicalBundlePrefix) else {
+                throw LoadError.missingAsset("Asset path '\(relativePath)' escapes bundle directory")
+            }
+            return candidate
+        }
+
+        let encoderURL = try resolveContainedAsset(encoderRel, label: "encoder")
+        let decoderURL = try resolveContainedAsset(decoderRel, label: "decoder")
+        let vocabURL = try resolveContainedAsset(vocabRel, label: "vocab")
 
         guard fm.fileExists(atPath: encoderURL.path) else {
             throw LoadError.missingAsset("Missing Cohere CoreML encoder at \(encoderURL.path)")
@@ -232,7 +252,16 @@ public actor CohereCoreMLSpeechModel {
         guard let rawVocab = try JSONSerialization.jsonObject(with: vocabData) as? [String: String] else {
             throw LoadError.invalidVocab("vocab.json at \(vocabURL.path) is not a string->string JSON map")
         }
-        let maxID = rawVocab.keys.compactMap(Int.init).max() ?? (Self.vocabSize - 1)
+        let maxAllowedVocabID = 262_144
+        var maxID = Self.vocabSize - 1
+        for key in rawVocab.keys {
+            guard let id = Int(key), id >= 0, id <= maxAllowedVocabID else {
+                throw LoadError.invalidVocab("vocab.json at \(vocabURL.path) contains out-of-range token id '\(key)'")
+            }
+            if id > maxID {
+                maxID = id
+            }
+        }
         var pieces = Array(repeating: "", count: max(Self.vocabSize, maxID + 1))
         for (k, v) in rawVocab {
             if let idx = Int(k), idx >= 0, idx < pieces.count {

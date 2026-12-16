@@ -81,8 +81,21 @@ public enum RequestMiddleware {
     public static func hostOnly(_ value: String) -> String {
         var v = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if v.hasPrefix("[") {
-            if let end = v.firstIndex(of: "]") {
+            guard let end = v.firstIndex(of: "]") else {
+                return v
+            }
+            let remainder = v[v.index(after: end)...]
+            if remainder.isEmpty {
                 return String(v[v.index(after: v.startIndex)..<end])
+            }
+            if remainder.hasPrefix(":") {
+                let portStr = remainder.dropFirst()
+                if !portStr.isEmpty,
+                   portStr.allSatisfy({ $0.isASCII && $0.isNumber }),
+                   let port = Int(portStr),
+                   (1...65535).contains(port) {
+                    return String(v[v.index(after: v.startIndex)..<end])
+                }
             }
             return v
         }

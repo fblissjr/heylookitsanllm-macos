@@ -558,8 +558,9 @@ public enum ProviderConfigSchema {
                     name: "chat_template_source",
                     type: .string,
                     defaultValue: nil,
+                    enumValues: ["auto", "jinja", "tokenizer_config", "chat_template_json"],
                     effect: .requiresReload,
-                    description: "Template source selection policy: auto, jinja, tokenizer_config, chat_template_json, or file path."
+                    description: "Template source selection policy over HTTP: auto, jinja, tokenizer_config, or chat_template_json (custom file paths are TOML-only)."
                 ),
                 ConfigFieldDescriptor(
                     name: "pipeline_ratios",
@@ -888,7 +889,8 @@ public enum ProviderConfigSchema {
                     defaultValue: .string("127.0.0.1"),
                     effect: .requiresReload,
                     ui: .hidden,
-                    description: "Loopback bind interface for llama-server subprocess."
+                    isFileOnly: true,
+                    description: "Loopback bind interface for llama-server subprocess (file-only)."
                 ),
                 ConfigFieldDescriptor(
                     name: "port",
@@ -897,7 +899,8 @@ public enum ProviderConfigSchema {
                     minimum: 0,
                     effect: .requiresReload,
                     ui: .hidden,
-                    description: "Port for llama-server subprocess (0 = auto free port)."
+                    isFileOnly: true,
+                    description: "Port for llama-server subprocess (0 = auto free port; file-only)."
                 ),
                 ConfigFieldDescriptor(
                     name: "startup_timeout_s",

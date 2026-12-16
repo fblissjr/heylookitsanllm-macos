@@ -510,4 +510,108 @@ struct EngineContractTests {
         )
         #expect(split >= quietStart && split <= quietEnd)
     }
+
+    @Test("ProviderConfigSchema enforces file_only on GGUF host/port and enum-only HTTP values on MLX chat_template_source")
+    func testFileOnlyAndChatTemplateSourceHTTPBounds() {
+        let ggufHostPatch = ProviderConfigSchema.validatePatch(provider: .gguf, patch: ["host": .string("0.0.0.0")])
+        if case .failure(let err) = ggufHostPatch {
+            #expect(err.statusCode == 422)
+            #expect(err.field == "host")
+        } else {
+            Issue.record("Expected GGUF host PATCH to be rejected as file_only")
+        }
+
+        let ggufPortPatch = ProviderConfigSchema.validatePatch(provider: .gguf, patch: ["port": .int(9999)])
+        if case .failure(let err) = ggufPortPatch {
+            #expect(err.statusCode == 422)
+            #expect(err.field == "port")
+        } else {
+            Issue.record("Expected GGUF port PATCH to be rejected as file_only")
+        }
+
+        let mlxPathPatch = ProviderConfigSchema.validatePatch(
+            provider: .mlx,
+            patch: ["chat_template_source": .string("/etc/passwd")]
+        )
+        if case .failure(let err) = mlxPathPatch {
+            #expect(err.statusCode == 422)
+            #expect(err.field == "chat_template_source")
+        } else {
+            Issue.record("Expected MLX chat_template_source filesystem path PATCH to be rejected with 422")
+        }
+
+        for allowed in ["auto", "jinja", "tokenizer_config", "chat_template_json"] {
+            let res = ProviderConfigSchema.validatePatch(
+                provider: .mlx,
+                patch: ["chat_template_source": .string(allowed)]
+            )
+            if case .failure(let err) = res {
+                Issue.record("Expected MLX chat_template_source=\(allowed) to pass, got: \(err.message)")
+            }
+        }
+    }
+
+    @Test("ArtifactProcessor.decodeRIFFChunksMonoPCM rejects malformed channel, bit-depth, and sample-rate headers safely")
+    func testMalformedRIFFWAVRejectedSafely() {
+        func makeRIFF(channels: UInt16, sampleRate: UInt32, bitsPerSample: UInt16, payloadBytes: Int = 64) -> Data {
+            var d = Data()
+            func u16(_ v: UInt16) { var le = v.littleEndian; withUnsafeBytes(of: &le) { d.append(contentsOf: $0) } }
+            func u32(_ v: UInt32) { var le = v.littleEndian; withUnsafeBytes(of: &le) { d.append(contentsOf: $0) } }
+            d.append(contentsOf: "RIFF".utf8)
+            u32(UInt32(36 + payloadBytes))
+            d.append(contentsOf: "WAVE".utf8)
+            d.append(contentsOf: "fmt ".utf8)
+            u32(16)
+            u16(1)
+            u16(channels)
+            u32(sampleRate)
+            u32(sampleRate * UInt32(max(1, Int(channels))) * UInt32(max(1, Int(bitsPerSample / 8))))
+            u16(channels &* max(1, bitsPerSample / 8))
+            u16(bitsPerSample)
+            d.append(contentsOf: "data".utf8)
+            u32(UInt32(payloadBytes))
+            d.append(Data(repeating: 0, count: payloadBytes))
+            return d
+        }
+
+        let badChannels = makeRIFF(channels: 65_535, sampleRate: 16_000, bitsPerSample: 16)
+        #expect(ArtifactProcessor.decodeRIFFChunksMonoPCM(from: badChannels) == nil)
+
+        let badBits = makeRIFF(channels: 1, sampleRate: 16_000, bitsPerSample: 65_535)
+        #expect(ArtifactProcessor.decodeRIFFChunksMonoPCM(from: badBits) == nil)
+
+        let badRate = makeRIFF(channels: 1, sampleRate: 999_999, bitsPerSample: 16)
+        #expect(ArtifactProcessor.decodeRIFFChunksMonoPCM(from: badRate) == nil)
+    }
+
+    @Test("CohereCoreMLSpeechModel rejects bundle path traversal and out-of-range vocab token IDs")
+    func testCohereSpeechRejectsBundlePathTraversalAndHugeVocabID() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("heylook-cohere-sec-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        // 1. Path traversal in metadata.json assets
+        let travDir = root.appendingPathComponent("trav", isDirectory: true)
+        try fm.createDirectory(at: travDir, withIntermediateDirectories: true)
+        let travMeta = """
+        {"assets": {"encoder": "cohere_encoder.mlmodelc", "decoder_step": "cohere_decoder.mlmodelc", "vocab": "../../etc/passwd"}}
+        """
+        try travMeta.write(to: travDir.appendingPathComponent("metadata.json"), atomically: true, encoding: .utf8)
+        #expect(throws: CohereCoreMLSpeechModel.LoadError.self) {
+            _ = try CohereCoreMLSpeechModel(bundleURL: travDir)
+        }
+
+        // 2. Out-of-range vocab.json token ID (OOM defense)
+        let oomDir = root.appendingPathComponent("oom", isDirectory: true)
+        try fm.createDirectory(at: oomDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: oomDir.appendingPathComponent("cohere_encoder.mlmodelc"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: oomDir.appendingPathComponent("cohere_decoder_cache_external_v3.mlmodelc"), withIntermediateDirectories: true)
+        try """
+        {"2000000000": "boom"}
+        """.write(to: oomDir.appendingPathComponent("vocab.json"), atomically: true, encoding: .utf8)
+        #expect(throws: CohereCoreMLSpeechModel.LoadError.self) {
+            _ = try CohereCoreMLSpeechModel(bundleURL: oomDir)
+        }
+    }
 }

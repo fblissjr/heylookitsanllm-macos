@@ -261,6 +261,8 @@ public actor SpeechTranscriptionService {
                     backend: "coreai_speech",
                     modelID: modelID
                 )
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
                 throw ProviderExecutionError.runtimeUnavailable(
                     modelID: modelID,
@@ -439,6 +441,10 @@ public actor SpeechTranscriptionService {
             } else {
                 try await analyzer.finalizeAndFinishThroughEndOfInput()
             }
+        } catch is CancellationError {
+            await analyzer.cancelAndFinishNow()
+            collectTask.cancel()
+            throw CancellationError()
         } catch {
             await analyzer.cancelAndFinishNow()
             collectTask.cancel()
@@ -514,8 +520,9 @@ public actor SpeechTranscriptionService {
 
     /// Encodes mono `Float32` samples (`[-1, 1]`) into a canonical 44-byte 16-bit PCM RIFF WAV container.
     public static func encodeCanonicalPCM16WAV(samples: [Float], sampleRate: Int = 16_000) -> Data {
-        let clampedRate = UInt32(max(1_000, sampleRate))
-        let dataBytesCount = UInt32(samples.count * 2)
+        let clampedRate = UInt32(max(1_000, min(384_000, sampleRate)))
+        let safeCount = min(samples.count, ArtifactProcessor.maxDecodedAudioSamples)
+        let dataBytesCount = UInt32(safeCount * 2)
         let riffChunkSize = 36 + dataBytesCount
         let byteRate = clampedRate * 2
 
@@ -545,7 +552,7 @@ public actor SpeechTranscriptionService {
         out.append(contentsOf: "data".utf8)
         appendU32(dataBytesCount)
 
-        for s in samples {
+        for s in samples.prefix(safeCount) {
             let clamped = max(-1.0, min(1.0, s))
             let i16 = Int16((clamped * 32767.0).rounded())
             appendU16(UInt16(bitPattern: i16))
