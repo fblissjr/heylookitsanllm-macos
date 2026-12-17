@@ -915,12 +915,35 @@ struct MessagesAndSagaContractTests {
         }
     }
 
-    @Test("RequestMiddleware.hostOnly rejects malformed bracketed IPv6 Host suffixes")
+    @Test("RequestMiddleware.hostOnly rejects malformed bracketed IPv6 and non-bracketed Host suffixes")
     func testMalformedBracketedIPv6HostRejected() {
         #expect(RequestMiddleware.isAllowedHostHeader("[::1]", allowedHosts: []) == true)
         #expect(RequestMiddleware.isAllowedHostHeader("[::1]:8000", allowedHosts: []) == true)
         #expect(RequestMiddleware.isAllowedHostHeader("[::1]evil.example", allowedHosts: []) == false)
         #expect(RequestMiddleware.isAllowedHostHeader("[::1]:notaport", allowedHosts: []) == false)
         #expect(RequestMiddleware.isAllowedHostHeader("[::1]:99999", allowedHosts: []) == false)
+        #expect(RequestMiddleware.isAllowedHostHeader("localhost:8000", allowedHosts: []) == true)
+        #expect(RequestMiddleware.isAllowedHostHeader("localhost.", allowedHosts: []) == true)
+        #expect(RequestMiddleware.isAllowedHostHeader("localhost:evil.com", allowedHosts: []) == false)
+        #expect(RequestMiddleware.isAllowedHostHeader("localhost:99999", allowedHosts: []) == false)
+        #expect(RequestMiddleware.isAllowedHostHeader("localhost:", allowedHosts: []) == false)
+        #expect(RequestMiddleware.isAllowedHostHeader("localhost...", allowedHosts: []) == false)
+    }
+
+    @Test("HTTPConnectionHandler rejects Int.max Content-Length and chunked hex sizes without crashing")
+    func testHTTPConnectionHandlerOverflowProtection() async {
+        let hugeCL = Data("POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: 9223372036854775807\r\n\r\n".utf8)
+        #expect(HTTPConnectionHandler.expectedTotalBytes(for: hugeCL) == nil)
+        #expect(HTTPConnectionHandler.parseNextRequest(from: hugeCL) == nil)
+
+        let hugeChunk = Data("POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n7fffffffffffffff\r\n".utf8)
+        #expect(HTTPConnectionHandler.expectedTotalBytes(for: hugeChunk) == nil)
+        #expect(HTTPConnectionHandler.parseNextRequest(from: hugeChunk) == nil)
+
+        let buf = HTTPConnectionHandler.ConnectionBufferActor()
+        let keepReading = await buf.append(hugeCL, isComplete: false, hadError: false)
+        #expect(keepReading == false)
+        let next = await buf.nextRequest()
+        #expect(next.overflowed == true)
     }
 }

@@ -191,29 +191,6 @@ public actor CohereCoreMLSpeechModel {
 
     public init(bundleURL: URL, computeUnits: MLComputeUnits = .cpuAndNeuralEngine) throws {
         let fm = FileManager.default
-        let metaURL = bundleURL.appendingPathComponent("metadata.json")
-        var encoderRel = "cohere_encoder.mlmodelc"
-        var decoderRel = "cohere_decoder_cache_external_v3.mlmodelc"
-        var vocabRel = "vocab.json"
-        var layers = 4
-        var kvHeads = 4
-        var hDim = 128
-
-        if let data = try? Data(contentsOf: metaURL),
-           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            if let assets = json["assets"] as? [String: Any] {
-                if let e = assets["encoder"] as? String, !e.isEmpty { encoderRel = e }
-                if let d = assets["decoder_step"] as? String, !d.isEmpty { decoderRel = d }
-                if let v = assets["vocab"] as? String, !v.isEmpty { vocabRel = v }
-            }
-            if let cfg = json["config"] as? [String: Any],
-               let dec = cfg["decoder"] as? [String: Any] {
-                if let l = dec["num_layers"] as? Int, l > 0 { layers = l }
-                if let h = dec["num_kv_heads"] as? Int, h > 0 { kvHeads = h }
-                if let d = dec["head_dim"] as? Int, d > 0 { hDim = d }
-            }
-        }
-
         let canonicalBundleDir = bundleURL.resolvingSymlinksInPath()
         let canonicalBundlePrefix = canonicalBundleDir.path.hasSuffix("/")
             ? canonicalBundleDir.path
@@ -232,6 +209,49 @@ public actor CohereCoreMLSpeechModel {
                 throw LoadError.missingAsset("Asset path '\(relativePath)' escapes bundle directory")
             }
             return candidate
+        }
+
+        var encoderRel = "cohere_encoder.mlmodelc"
+        var decoderRel = "cohere_decoder_cache_external_v3.mlmodelc"
+        var vocabRel = "vocab.json"
+        var layers = 4
+        var kvHeads = 4
+        var hDim = 128
+
+        let rawMetaPath = canonicalBundleDir.appendingPathComponent("metadata.json").path
+        var isDir: ObjCBool = false
+        let metaExists = (try? fm.attributesOfItem(atPath: rawMetaPath)) != nil || fm.fileExists(atPath: rawMetaPath, isDirectory: &isDir)
+        if metaExists {
+            let metaURL = try resolveContainedAsset("metadata.json", label: "metadata")
+            if let data = try? Data(contentsOf: metaURL),
+               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                if let assets = json["assets"] as? [String: Any] {
+                    if let e = assets["encoder"] as? String, !e.isEmpty { encoderRel = e }
+                    if let d = assets["decoder_step"] as? String, !d.isEmpty { decoderRel = d }
+                    if let v = assets["vocab"] as? String, !v.isEmpty { vocabRel = v }
+                }
+                if let cfg = json["config"] as? [String: Any],
+                   let dec = cfg["decoder"] as? [String: Any] {
+                    if let l = dec["num_layers"] as? Int {
+                        guard (1...64).contains(l) else {
+                            throw LoadError.coreMLFailure("metadata.json num_layers \(l) is outside supported range 1...64")
+                        }
+                        layers = l
+                    }
+                    if let h = dec["num_kv_heads"] as? Int {
+                        guard (1...64).contains(h) else {
+                            throw LoadError.coreMLFailure("metadata.json num_kv_heads \(h) is outside supported range 1...64")
+                        }
+                        kvHeads = h
+                    }
+                    if let d = dec["head_dim"] as? Int {
+                        guard (1...1024).contains(d) else {
+                            throw LoadError.coreMLFailure("metadata.json head_dim \(d) is outside supported range 1...1024")
+                        }
+                        hDim = d
+                    }
+                }
+            }
         }
 
         let encoderURL = try resolveContainedAsset(encoderRel, label: "encoder")
@@ -255,7 +275,7 @@ public actor CohereCoreMLSpeechModel {
         let maxAllowedVocabID = 262_144
         var maxID = Self.vocabSize - 1
         for key in rawVocab.keys {
-            guard let id = Int(key), id >= 0, id <= maxAllowedVocabID else {
+            guard let id = Int(key), String(id) == key, id >= 0, id <= maxAllowedVocabID else {
                 throw LoadError.invalidVocab("vocab.json at \(vocabURL.path) contains out-of-range token id '\(key)'")
             }
             if id > maxID {

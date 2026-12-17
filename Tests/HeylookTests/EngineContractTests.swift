@@ -549,11 +549,26 @@ struct EngineContractTests {
                 Issue.record("Expected MLX chat_template_source=\(allowed) to pass, got: \(err.message)")
             }
         }
+
+        // draft_model_path (and alias draft_model) must also be file_only across GGUF & MLX
+        let draftChecks = [
+            ProviderConfigSchema.validatePatch(provider: .gguf, patch: ["draft_model_path": .string("/tmp/draft.gguf")]),
+            ProviderConfigSchema.validatePatch(provider: .gguf, patch: ["draft_model": .string("/tmp/draft.gguf")]),
+            ProviderConfigSchema.validatePatch(provider: .mlx, patch: ["draft_model_path": .string("/tmp/draft-mlx")]),
+        ]
+        for res in draftChecks {
+            if case .failure(let err) = res {
+                #expect(err.statusCode == 422)
+                #expect(err.field == "draft_model_path")
+            } else {
+                Issue.record("Expected draft_model_path PATCH to be rejected as file_only")
+            }
+        }
     }
 
     @Test("ArtifactProcessor.decodeRIFFChunksMonoPCM rejects malformed channel, bit-depth, and sample-rate headers safely")
     func testMalformedRIFFWAVRejectedSafely() {
-        func makeRIFF(channels: UInt16, sampleRate: UInt32, bitsPerSample: UInt16, payloadBytes: Int = 64) -> Data {
+        func makeRIFF(audioFormat: UInt16 = 1, channels: UInt16, sampleRate: UInt32, bitsPerSample: UInt16, payloadBytes: Int = 64) -> Data {
             var d = Data()
             func u16(_ v: UInt16) { var le = v.littleEndian; withUnsafeBytes(of: &le) { d.append(contentsOf: $0) } }
             func u32(_ v: UInt32) { var le = v.littleEndian; withUnsafeBytes(of: &le) { d.append(contentsOf: $0) } }
@@ -562,7 +577,7 @@ struct EngineContractTests {
             d.append(contentsOf: "WAVE".utf8)
             d.append(contentsOf: "fmt ".utf8)
             u32(16)
-            u16(1)
+            u16(audioFormat)
             u16(channels)
             u32(sampleRate)
             u32(sampleRate * UInt32(max(1, Int(channels))) * UInt32(max(1, Int(bitsPerSample / 8))))
@@ -574,17 +589,42 @@ struct EngineContractTests {
             return d
         }
 
-        let badChannels = makeRIFF(channels: 65_535, sampleRate: 16_000, bitsPerSample: 16)
-        #expect(ArtifactProcessor.decodeRIFFChunksMonoPCM(from: badChannels) == nil)
-
-        let badBits = makeRIFF(channels: 1, sampleRate: 16_000, bitsPerSample: 65_535)
-        #expect(ArtifactProcessor.decodeRIFFChunksMonoPCM(from: badBits) == nil)
-
-        let badRate = makeRIFF(channels: 1, sampleRate: 999_999, bitsPerSample: 16)
-        #expect(ArtifactProcessor.decodeRIFFChunksMonoPCM(from: badRate) == nil)
+        #expect(ArtifactProcessor.decodeRIFFChunksMonoPCM(from: makeRIFF(channels: 0, sampleRate: 16_000, bitsPerSample: 16)) == nil)
+        #expect(ArtifactProcessor.decodeRIFFChunksMonoPCM(from: makeRIFF(channels: 65_535, sampleRate: 16_000, bitsPerSample: 16)) == nil)
+        #expect(ArtifactProcessor.decodeRIFFChunksMonoPCM(from: makeRIFF(channels: 1, sampleRate: 0, bitsPerSample: 16)) == nil)
+        #expect(ArtifactProcessor.decodeRIFFChunksMonoPCM(from: makeRIFF(channels: 1, sampleRate: 999_999, bitsPerSample: 16)) == nil)
+        #expect(ArtifactProcessor.decodeRIFFChunksMonoPCM(from: makeRIFF(channels: 1, sampleRate: 16_000, bitsPerSample: 0)) == nil)
+        #expect(ArtifactProcessor.decodeRIFFChunksMonoPCM(from: makeRIFF(channels: 1, sampleRate: 16_000, bitsPerSample: 65_535)) == nil)
+        #expect(ArtifactProcessor.decodeRIFFChunksMonoPCM(from: makeRIFF(audioFormat: 3, channels: 1, sampleRate: 16_000, bitsPerSample: 16)) == nil)
     }
 
-    @Test("CohereCoreMLSpeechModel rejects bundle path traversal and out-of-range vocab token IDs")
+    @Test("ArtifactProcessor.resampleMonoFloatPCM and SpeechTranscriptionService.encodeCanonicalPCM16WAV handle edge cases safely")
+    func testResampleBoundaryAndWAVNaNSafety() {
+        // Single-sample & boundary resampling must not read OOB or produce NaN
+        let single = ArtifactProcessor.resampleMonoFloatPCM(samples: [0.5], sourceSampleRate: 8_000, targetSampleRate: 16_000)
+        #expect(single.count == 2)
+        #expect(single.allSatisfy { $0.isFinite && abs($0 - 0.5) < 0.01 })
+
+        let ramp: [Float] = [0.0, 0.25, 0.5, 0.75, 1.0]
+        let upsampled = ArtifactProcessor.resampleMonoFloatPCM(samples: ramp, sourceSampleRate: 1_234, targetSampleRate: 16_000)
+        #expect(!upsampled.isEmpty)
+        let upsampledAllFinite = upsampled.allSatisfy(\.isFinite)
+        #expect(upsampledAllFinite)
+
+        // NaN samples must encode as silence (0), never full-scale +32767
+        let wav = SpeechTranscriptionService.encodeCanonicalPCM16WAV(samples: [.nan, .infinity, -.infinity, 0.5], sampleRate: 16_000)
+        #expect(wav.count == 44 + 8)
+        let s0 = wav.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 44, as: Int16.self).littleEndian }
+        let s1 = wav.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 46, as: Int16.self).littleEndian }
+        let s2 = wav.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 48, as: Int16.self).littleEndian }
+        let s3 = wav.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 50, as: Int16.self).littleEndian }
+        #expect(s0 == 0)
+        #expect(s1 == 0)
+        #expect(s2 == 0)
+        #expect(s3 > 16_000)
+    }
+
+    @Test("CohereCoreMLSpeechModel rejects bundle path traversal, symlinked metadata, and out-of-range decoder/vocab config")
     func testCohereSpeechRejectsBundlePathTraversalAndHugeVocabID() throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent("heylook-cohere-sec-\(UUID().uuidString)", isDirectory: true)
@@ -602,7 +642,27 @@ struct EngineContractTests {
             _ = try CohereCoreMLSpeechModel(bundleURL: travDir)
         }
 
-        // 2. Out-of-range vocab.json token ID (OOM defense)
+        // 2. Symlinked metadata.json pointing outside bundleURL
+        let outsideMeta = root.appendingPathComponent("outside.json")
+        try "{}".write(to: outsideMeta, atomically: true, encoding: .utf8)
+        let symDir = root.appendingPathComponent("sym", isDirectory: true)
+        try fm.createDirectory(at: symDir, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: symDir.appendingPathComponent("metadata.json"), withDestinationURL: outsideMeta)
+        #expect(throws: CohereCoreMLSpeechModel.LoadError.self) {
+            _ = try CohereCoreMLSpeechModel(bundleURL: symDir)
+        }
+
+        // 3. Out-of-range decoder cache dimensions in metadata.json (OOM defense)
+        let hugeDimDir = root.appendingPathComponent("hugedim", isDirectory: true)
+        try fm.createDirectory(at: hugeDimDir, withIntermediateDirectories: true)
+        try """
+        {"config": {"decoder": {"num_layers": 999999, "num_kv_heads": 4, "head_dim": 128}}}
+        """.write(to: hugeDimDir.appendingPathComponent("metadata.json"), atomically: true, encoding: .utf8)
+        #expect(throws: CohereCoreMLSpeechModel.LoadError.self) {
+            _ = try CohereCoreMLSpeechModel(bundleURL: hugeDimDir)
+        }
+
+        // 4. Out-of-range vocab.json token ID (OOM defense)
         let oomDir = root.appendingPathComponent("oom", isDirectory: true)
         try fm.createDirectory(at: oomDir, withIntermediateDirectories: true)
         try fm.createDirectory(at: oomDir.appendingPathComponent("cohere_encoder.mlmodelc"), withIntermediateDirectories: true)

@@ -100,9 +100,17 @@ public enum RequestMiddleware {
             return v
         }
         if v.filter({ $0 == ":" }).count == 1, let colon = v.lastIndex(of: ":") {
-            v = String(v[..<colon])
+            let portStr = v[v.index(after: colon)...]
+            if !portStr.isEmpty,
+               portStr.allSatisfy({ $0.isASCII && $0.isNumber }),
+               let port = Int(portStr),
+               (1...65535).contains(port) {
+                v = String(v[..<colon])
+            } else {
+                return v
+            }
         }
-        while v.hasSuffix(".") {
+        if v.hasSuffix(".") {
             v.removeLast()
         }
         return v

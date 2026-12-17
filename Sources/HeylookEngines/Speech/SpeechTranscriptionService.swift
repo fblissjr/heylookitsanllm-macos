@@ -553,7 +553,7 @@ public actor SpeechTranscriptionService {
         appendU32(dataBytesCount)
 
         for s in samples.prefix(safeCount) {
-            let clamped = max(-1.0, min(1.0, s))
+            let clamped: Float = s.isFinite ? max(-1.0, min(1.0, s)) : 0.0
             let i16 = Int16((clamped * 32767.0).rounded())
             appendU16(UInt16(bitPattern: i16))
         }

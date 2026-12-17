@@ -649,9 +649,9 @@ public enum ArtifactProcessor {
 
             if chunkID == "fmt " && clampedEnd - payloadStart >= 16 {
                 audioFormat = readUInt16LE(payloadStart)
-                channels = max(1, Int(readUInt16LE(payloadStart + 2)))
-                srcSampleRate = max(1_000, Int(readUInt32LE(payloadStart + 4)))
-                bitsPerSample = max(8, Int(readUInt16LE(payloadStart + 14)))
+                channels = Int(readUInt16LE(payloadStart + 2))
+                srcSampleRate = Int(readUInt32LE(payloadStart + 4))
+                bitsPerSample = Int(readUInt16LE(payloadStart + 14))
                 if audioFormat == 0xFFFE && clampedEnd - payloadStart >= 26 {
                     audioFormat = readUInt16LE(payloadStart + 24)
                 }
@@ -678,7 +678,7 @@ public enum ArtifactProcessor {
         guard frameStride > 0 else { return nil }
         let frameCount = resolvedRange.count / frameStride
         guard frameCount > 0 else { return [] }
-        guard audioFormat == 1 || audioFormat == 3 else { return nil }
+        guard audioFormat == 1 || (audioFormat == 3 && bitsPerSample == 32) else { return nil }
 
         let maxRawFrames = Self.maxDecodedAudioSamples * 4
         let clampedTargetRate = max(1_000, targetSampleRate)
@@ -758,21 +758,31 @@ public enum ArtifactProcessor {
         if let audioFile = try? AVAudioFile(forReading: url) {
             let srcFormat = audioFile.processingFormat
             let rawLength = audioFile.length
+            let channels = Int(srcFormat.channelCount)
             let maxRawFrames = Int64(min(UInt32.max, UInt32(Self.maxDecodedAudioSamples * 4)))
-            if rawLength > 0, rawLength <= maxRawFrames {
-                let frameCount = AVAudioFrameCount(rawLength)
+            if rawLength > 0,
+               (1...16).contains(channels),
+               srcFormat.sampleRate >= 1_000,
+               srcFormat.sampleRate <= 384_000 {
+                let maxSourceFramesForCap = max(
+                    1,
+                    min(
+                        maxRawFrames,
+                        Int64((Double(Self.maxDecodedAudioSamples) * srcFormat.sampleRate / targetRate).rounded(.down))
+                    )
+                )
+                let framesToRead = min(rawLength, maxSourceFramesForCap)
+                let frameCount = AVAudioFrameCount(framesToRead)
                 if let srcBuffer = AVAudioPCMBuffer(pcmFormat: srcFormat, frameCapacity: frameCount) {
-                    try? audioFile.read(into: srcBuffer)
+                    try? audioFile.read(into: srcBuffer, frameCount: frameCount)
                     let readFrames = Int(srcBuffer.frameLength)
                     if readFrames > 0, let channelData = srcBuffer.floatChannelData {
-                        let channels = max(1, Int(srcFormat.channelCount))
                         var monoSource = [Float](repeating: 0, count: readFrames)
                         if channels == 1 {
                             monoSource = Array(UnsafeBufferPointer(start: channelData[0], count: readFrames))
                         } else {
                             for ch in 0..<channels {
-                                let chPtr = UnsafeBufferPointer(start: channelData[ch], count: readFrames)
-                                vDSP_vadd(monoSource, 1, Array(chPtr), 1, &monoSource, 1, vDSP_Length(readFrames))
+                                vDSP_vadd(monoSource, 1, channelData[ch], 1, &monoSource, 1, vDSP_Length(readFrames))
                             }
                             var invCh = 1.0 / Float(channels)
                             vDSP_vsmul(monoSource, 1, &invCh, &monoSource, 1, vDSP_Length(readFrames))
@@ -822,37 +832,43 @@ public enum ArtifactProcessor {
         let trackOutput = AVAssetReaderTrackOutput(track: audioTrack, outputSettings: outputSettings)
         let sampleProvider = reader.outputProvider(for: trackOutput)
         guard (try? reader.start()) != nil else { return [] }
+        defer { reader.cancelReading() }
 
         var decoded = [Float]()
-        while let readySampleBuffer = try? await sampleProvider.next() {
-            try Task.checkCancellation()
-            if decoded.count >= Self.maxDecodedAudioSamples {
-                reader.cancelReading()
-                break
-            }
-            readySampleBuffer.withUnsafeSampleBuffer { sampleBuffer in
-                if let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) {
-                    let byteLen = CMBlockBufferGetDataLength(blockBuffer)
-                    if byteLen >= MemoryLayout<Float>.size {
-                        var rawBytes = [UInt8](repeating: 0, count: byteLen)
-                        let copyStatus = CMBlockBufferCopyDataBytes(
-                            blockBuffer,
-                            atOffset: 0,
-                            dataLength: byteLen,
-                            destination: &rawBytes
-                        )
-                        if copyStatus == kCMBlockBufferNoErr {
-                            let remaining = max(0, Self.maxDecodedAudioSamples - decoded.count)
-                            let sampleCount = min(byteLen / MemoryLayout<Float>.size, remaining)
-                            rawBytes.withUnsafeBytes { rawPtr in
-                                if let fPtr = rawPtr.baseAddress?.assumingMemoryBound(to: Float.self) {
-                                    decoded.append(contentsOf: UnsafeBufferPointer(start: fPtr, count: sampleCount))
+        do {
+            while let readySampleBuffer = try await sampleProvider.next() {
+                try Task.checkCancellation()
+                if decoded.count >= Self.maxDecodedAudioSamples {
+                    break
+                }
+                readySampleBuffer.withUnsafeSampleBuffer { sampleBuffer in
+                    if let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) {
+                        let byteLen = CMBlockBufferGetDataLength(blockBuffer)
+                        if byteLen >= MemoryLayout<Float>.size {
+                            var rawBytes = [UInt8](repeating: 0, count: byteLen)
+                            let copyStatus = CMBlockBufferCopyDataBytes(
+                                blockBuffer,
+                                atOffset: 0,
+                                dataLength: byteLen,
+                                destination: &rawBytes
+                            )
+                            if copyStatus == kCMBlockBufferNoErr {
+                                let remaining = max(0, Self.maxDecodedAudioSamples - decoded.count)
+                                let sampleCount = min(byteLen / MemoryLayout<Float>.size, remaining)
+                                rawBytes.withUnsafeBytes { rawPtr in
+                                    if let fPtr = rawPtr.baseAddress?.assumingMemoryBound(to: Float.self) {
+                                        decoded.append(contentsOf: UnsafeBufferPointer(start: fPtr, count: sampleCount))
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            // End of stream or unreadable tail
         }
         return decoded.allSatisfy(\.isFinite) ? decoded : []
     }
@@ -877,6 +893,9 @@ public enum ArtifactProcessor {
             return []
         }
         let outCountEst = max(1, Int(estDouble))
+        if samples.count == 1 {
+            return [Float](repeating: samples[0], count: outCountEst)
+        }
         let chunkCapacity = AVAudioFrameCount(min(max(outCountEst + 64, 4096), 262_144))
         if let srcFmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sourceSampleRate, channels: 1, interleaved: false),
            let dstFmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: targetSampleRate, channels: 1, interleaved: false),
@@ -924,15 +943,24 @@ public enum ArtifactProcessor {
             }
         }
 
-        // Pure-Accelerate `vDSP_vlint` fallback
-        var positions = [Float](repeating: 0, count: outCountEst)
-        let ratio = Float(sourceSampleRate / targetSampleRate)
-        let maxIndex = Float(max(0, samples.count - 1))
-        for i in 0..<outCountEst {
-            positions[i] = min(maxIndex, Float(i) * ratio)
-        }
+        // Exact Double-indexed linear interpolation fallback (avoids vDSP_vlint OOB at last index and Float precision > 2^24)
+        let ratio = sourceSampleRate / targetSampleRate
+        let lastIdx = samples.count - 1
         var resampled = [Float](repeating: 0, count: outCountEst)
-        vDSP_vlint(samples, positions, 1, &resampled, 1, vDSP_Length(outCountEst), vDSP_Length(samples.count))
+        for i in 0..<outCountEst {
+            let pos = Double(i) * ratio
+            if pos >= Double(lastIdx) {
+                resampled[i] = samples[lastIdx]
+            } else if pos <= 0 {
+                resampled[i] = samples[0]
+            } else {
+                let idx = Int(pos)
+                let frac = Float(pos - Double(idx))
+                let s0 = samples[idx]
+                let s1 = samples[idx + 1]
+                resampled[i] = s0 + frac * (s1 - s0)
+            }
+        }
         return resampled
     }
 

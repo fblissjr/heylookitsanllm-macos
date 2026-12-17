@@ -446,6 +446,7 @@ public enum ProviderConfigSchema {
                 defaultValue: nil,
                 effect: .requiresReload,
                 arg: provider == .gguf ? "-md" : nil,
+                isFileOnly: true,
                 description: "Sidecar speculative drafter weights/folder path."
             ),
         ])

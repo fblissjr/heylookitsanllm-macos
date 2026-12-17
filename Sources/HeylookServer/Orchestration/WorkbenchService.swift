@@ -1098,7 +1098,16 @@ public actor WorkbenchService: WorkbenchBackend {
 
     public static let maxTranscriptionAudioBytes: Int = 50 * 1024 * 1024
 
+    private static func exceedsBase64ByteBudget(_ base64: String, maxDecodedBytes: Int) -> Bool {
+        guard maxDecodedBytes > 0 else { return !base64.isEmpty }
+        let maxEncodedBytes = ((maxDecodedBytes / 3) + 2) * 4 + (maxDecodedBytes / 32)
+        return base64.utf8.count > maxEncodedBytes
+    }
+
     public func transcribeAudio(_ request: AudioTranscriptionRequest, requestID: String) async throws -> [String: JSONValue] {
+        guard !Self.exceedsBase64ByteBudget(request.audioBase64, maxDecodedBytes: Self.maxTranscriptionAudioBytes) else {
+            throw WorkbenchError.unprocessable(message: "audio_base64 exceeds 50 MiB limit")
+        }
         guard let wavData = Data(base64Encoded: request.audioBase64), !wavData.isEmpty else {
             throw WorkbenchError.badRequest("audio_base64 must be non-empty valid base64 WAV audio")
         }
@@ -1156,7 +1165,9 @@ public actor WorkbenchService: WorkbenchBackend {
         cancellationSignal: StreamCancellationSignal,
         onSSEFrame: (@Sendable (String) async -> Void)?
     ) async throws -> [String: JSONValue] {
-        try enforceConversationNotGenerating(conversationID)
+        guard !Self.exceedsBase64ByteBudget(request.audioBase64, maxDecodedBytes: Self.maxTranscriptionAudioBytes) else {
+            throw WorkbenchError.unprocessable(message: "audio_base64 exceeds 50 MiB limit")
+        }
         guard let wavData = Data(base64Encoded: request.audioBase64), !wavData.isEmpty else {
             throw WorkbenchError.badRequest("audio_base64 must be non-empty valid base64 WAV audio")
         }
@@ -1169,11 +1180,16 @@ public actor WorkbenchService: WorkbenchBackend {
         if cancellationSignal.isCancelled {
             throw WorkbenchError.conflict(code: "cancelled", message: "Voice generation '\(requestID)' was cancelled")
         }
-        let asrExecID = registry.register(
-            requestID: requestID,
+        guard let asrExecID = registry.tryAcquireConversationLock(
             conversationID: conversationID,
+            requestID: requestID,
             modelID: request.asrModel ?? "asr"
-        )
+        ) else {
+            throw WorkbenchError.conflict(
+                code: "generation_in_progress",
+                message: "Conversation '\(conversationID)' already has an active generation"
+            )
+        }
         let schedulerRef = self.scheduler
         let langHint = request.languageHint ?? "en"
         let preferredASR = request.asrModel
@@ -1190,18 +1206,22 @@ public actor WorkbenchService: WorkbenchBackend {
         registry.addCancelHandler(for: requestID, executionID: asrExecID) {
             asrTask.cancel()
         }
+        cancellationSignal.onCancel {
+            asrTask.cancel()
+        }
         let asr: ANESpeechTranscriptionResult
         do {
             asr = try await asrTask.value
         } catch is CancellationError {
-            registry.finish(requestID: requestID, executionID: asrExecID)
+            registry.releaseConversationLock(conversationID: conversationID, requestID: requestID, executionID: asrExecID)
             throw WorkbenchError.conflict(code: "cancelled", message: "Voice generation '\(requestID)' was cancelled")
         } catch {
-            registry.finish(requestID: requestID, executionID: asrExecID)
+            registry.releaseConversationLock(conversationID: conversationID, requestID: requestID, executionID: asrExecID)
             throw Self.mapASRError(error)
         }
-        registry.finish(requestID: requestID, executionID: asrExecID)
-        if cancellationSignal.isCancelled || registry.state(for: requestID).isAborted {
+        let wasAborted = cancellationSignal.isCancelled || registry.state(for: requestID).isAborted
+        registry.releaseConversationLock(conversationID: conversationID, requestID: requestID, executionID: asrExecID)
+        if wasAborted || cancellationSignal.isCancelled {
             throw WorkbenchError.conflict(code: "cancelled", message: "Voice generation '\(requestID)' was cancelled")
         }
 
@@ -1260,146 +1280,160 @@ public actor WorkbenchService: WorkbenchBackend {
 
         let resolved = try await resolveEmbeddingEngine(forModel: modelID)
         let engine = resolved.engine
-        var embeddingInputs: [EmbeddingInput] = []
-        embeddingInputs.reserveCapacity(request.items.count)
-
-        var totalRequestMediaBytes = 0
-        for (idx, item) in request.items.enumerated() {
-            if let badMimeMsg = item.hasInvalidMediaMIME {
-                throw WorkbenchError.unprocessable(message: badMimeMsg)
-            }
-            guard !item.content.isEmpty && item.content.count <= EmbeddingRequestLimits.maxBlocksPerItem else {
-                throw WorkbenchError.unprocessable(
-                    message: "input[\(idx)].content must contain 1...\(EmbeddingRequestLimits.maxBlocksPerItem) blocks"
-                )
-            }
-
-            var parts: [EmbeddingPart] = []
-            var itemWindowOpts: VideoWindowOptions? = nil
-            var itemAudioWindowOpts: AudioWindowOptions? = nil
-            for (bIdx, block) in item.content.enumerated() {
-                switch block {
-                case .text(let s):
-                    guard s.count <= EmbeddingRequestLimits.maxTextChars else {
-                        throw WorkbenchError.unprocessable(
-                            message: "input[\(idx)] text exceeds \(EmbeddingRequestLimits.maxTextChars) characters"
-                        )
-                    }
-                    parts.append(.text(s))
-                case .thinking:
-                    throw WorkbenchError.unprocessable(
-                        message: "input[\(idx)]: thinking blocks are not valid in /v1/embeddings"
-                    )
-                case .media(let m):
-                    guard let kind = ArtifactKind(rawValue: m.kind), kind.isMedia else {
-                        throw WorkbenchError.unprocessable(
-                            message: "input[\(idx)]: unsupported media type '\(m.kind)'"
-                        )
-                    }
-                    let expectedPrefix = "\(m.kind)/"
-                    guard m.mediaType.lowercased().hasPrefix(expectedPrefix) else {
-                        throw WorkbenchError.unprocessable(
-                            message: "input[\(idx)]: media_type '\(m.mediaType)' must match content block type '\(m.kind)'"
-                        )
-                    }
-                    if let explicitWin = item.videoWindowsByBlockIndex[bIdx] {
-                        guard m.kind == "video" else {
-                            throw WorkbenchError.unprocessable(
-                                message: "input[\(idx)]: windows applies to video blocks only"
-                            )
-                        }
-                        guard item.content.count == 1 else {
-                            throw WorkbenchError.unprocessable(
-                                message: "input[\(idx)]: an item with video windows must contain only that video block"
-                            )
-                        }
-                        itemWindowOpts = explicitWin
-                    }
-                    if let explicitAudioWin = item.audioWindowsByBlockIndex[bIdx] {
-                        guard m.kind == "audio" else {
-                            throw WorkbenchError.unprocessable(
-                                message: "input[\(idx)]: audio windows applies to audio blocks only"
-                            )
-                        }
-                        guard item.content.count == 1 else {
-                            throw WorkbenchError.unprocessable(
-                                message: "input[\(idx)]: an item with audio windows must contain only that audio block"
-                            )
-                        }
-                        itemAudioWindowOpts = explicitAudioWin
-                    }
-                    let capBytes = (m.kind == "video")
-                        ? EmbeddingRequestLimits.maxVideoBytes
-                        : EmbeddingRequestLimits.maxImageOrAudioBytes
-                    let remainingRequestBytes = max(0, EmbeddingRequestLimits.maxRequestMediaBytes - totalRequestMediaBytes)
-                    let rawBytes: Data
-                    if !m.dataBase64.isEmpty {
-                        guard let decoded = Data(base64Encoded: m.dataBase64) else {
-                            throw WorkbenchError.badRequest("input[\(idx)]: invalid base64 media payload")
-                        }
-                        rawBytes = decoded
-                    } else if let urlStr = m.url, let url = URL(string: urlStr),
-                              let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" {
-                        let streamBudget = min(capBytes, remainingRequestBytes)
-                        rawBytes = try await RemoteMediaFetcher.fetch(
-                            url: url,
-                            maxBytes: streamBudget,
-                            itemIndex: idx,
-                            kind: m.kind
-                        )
-                    } else {
-                        throw WorkbenchError.badRequest("input[\(idx)]: media source must provide base64 data or http(s) url")
-                    }
-
-                    guard rawBytes.count <= capBytes else {
-                        throw WorkbenchError.unprocessable(
-                            message: "input[\(idx)]: \(m.kind) payload exceeds \(capBytes / (1024 * 1024)) MiB limit"
-                        )
-                    }
-                    totalRequestMediaBytes += rawBytes.count
-                    guard totalRequestMediaBytes <= EmbeddingRequestLimits.maxRequestMediaBytes else {
-                        throw WorkbenchError.unprocessable(
-                            message: "Total request media payload exceeds \(EmbeddingRequestLimits.maxRequestMediaBytes / (1024 * 1024)) MiB"
-                        )
-                    }
-                    let sampling = itemWindowOpts?.sampling ?? .off
-                    parts.append(.media(kind: kind, mimeType: m.mediaType, data: rawBytes, windowSampling: sampling))
-                }
-            }
-
-            let embInput: EmbeddingInput
-            if item.hasExplicitPromptName {
-                embInput = EmbeddingInput(
-                    parts: parts,
-                    promptName: item.promptName,
-                    title: nil,
-                    videoWindows: itemWindowOpts,
-                    audioWindows: itemAudioWindowOpts,
-                    visionTokens: request.visionTokens
-                )
-            } else {
-                embInput = EmbeddingInput(
-                    parts: parts,
-                    promptName: nil,
-                    title: nil,
-                    videoWindows: itemWindowOpts,
-                    audioWindows: itemAudioWindowOpts,
-                    visionTokens: request.visionTokens
-                )
-            }
-            _ = try embInput.resolvedVideoWindows(itemIndex: idx)
-            _ = try embInput.resolvedAudioWindows(itemIndex: idx)
-            embeddingInputs.append(embInput)
-        }
-
         let execID = registry.register(requestID: requestID, conversationID: nil, modelID: modelID)
         let startedAt = Date()
         let schedulerRef = self.scheduler
         let usesGPU = resolved.usesGPU
         let dims = request.dimensions
-        let inputsCopy = embeddingInputs
+        let requestItems = request.items
+        let visionTokens = request.visionTokens
         let runnerTask = Task<EmbeddingResult, Error> {
             try Task.checkCancellation()
+            var embeddingInputs: [EmbeddingInput] = []
+            embeddingInputs.reserveCapacity(requestItems.count)
+
+            var totalRequestMediaBytes = 0
+            for (idx, item) in requestItems.enumerated() {
+                try Task.checkCancellation()
+                if let badMimeMsg = item.hasInvalidMediaMIME {
+                    throw WorkbenchError.unprocessable(message: badMimeMsg)
+                }
+                guard !item.content.isEmpty && item.content.count <= EmbeddingRequestLimits.maxBlocksPerItem else {
+                    throw WorkbenchError.unprocessable(
+                        message: "input[\(idx)].content must contain 1...\(EmbeddingRequestLimits.maxBlocksPerItem) blocks"
+                    )
+                }
+
+                var parts: [EmbeddingPart] = []
+                var itemWindowOpts: VideoWindowOptions? = nil
+                var itemAudioWindowOpts: AudioWindowOptions? = nil
+                for (bIdx, block) in item.content.enumerated() {
+                    switch block {
+                    case .text(let s):
+                        guard s.count <= EmbeddingRequestLimits.maxTextChars else {
+                            throw WorkbenchError.unprocessable(
+                                message: "input[\(idx)] text exceeds \(EmbeddingRequestLimits.maxTextChars) characters"
+                            )
+                        }
+                        parts.append(.text(s))
+                    case .thinking:
+                        throw WorkbenchError.unprocessable(
+                            message: "input[\(idx)]: thinking blocks are not valid in /v1/embeddings"
+                        )
+                    case .media(let m):
+                        guard let kind = ArtifactKind(rawValue: m.kind), kind.isMedia else {
+                            throw WorkbenchError.unprocessable(
+                                message: "input[\(idx)]: unsupported media type '\(m.kind)'"
+                            )
+                        }
+                        let expectedPrefix = "\(m.kind)/"
+                        guard m.mediaType.lowercased().hasPrefix(expectedPrefix) else {
+                            throw WorkbenchError.unprocessable(
+                                message: "input[\(idx)]: media_type '\(m.mediaType)' must match content block type '\(m.kind)'"
+                            )
+                        }
+                        if let explicitWin = item.videoWindowsByBlockIndex[bIdx] {
+                            guard m.kind == "video" else {
+                                throw WorkbenchError.unprocessable(
+                                    message: "input[\(idx)]: windows applies to video blocks only"
+                                )
+                            }
+                            guard item.content.count == 1 else {
+                                throw WorkbenchError.unprocessable(
+                                    message: "input[\(idx)]: an item with video windows must contain only that video block"
+                                )
+                            }
+                            itemWindowOpts = explicitWin
+                        }
+                        if let explicitAudioWin = item.audioWindowsByBlockIndex[bIdx] {
+                            guard m.kind == "audio" else {
+                                throw WorkbenchError.unprocessable(
+                                    message: "input[\(idx)]: audio windows applies to audio blocks only"
+                                )
+                            }
+                            guard item.content.count == 1 else {
+                                throw WorkbenchError.unprocessable(
+                                    message: "input[\(idx)]: an item with audio windows must contain only that audio block"
+                                )
+                            }
+                            itemAudioWindowOpts = explicitAudioWin
+                        }
+                        let capBytes = (m.kind == "video")
+                            ? EmbeddingRequestLimits.maxVideoBytes
+                            : EmbeddingRequestLimits.maxImageOrAudioBytes
+                        let remainingRequestBytes = max(0, EmbeddingRequestLimits.maxRequestMediaBytes - totalRequestMediaBytes)
+                        let rawBytes: Data
+                        if !m.dataBase64.isEmpty {
+                            guard !Self.exceedsBase64ByteBudget(m.dataBase64, maxDecodedBytes: capBytes) else {
+                                throw WorkbenchError.unprocessable(
+                                    message: "input[\(idx)]: \(m.kind) payload exceeds \(capBytes / (1024 * 1024)) MiB limit"
+                                )
+                            }
+                            guard !Self.exceedsBase64ByteBudget(m.dataBase64, maxDecodedBytes: remainingRequestBytes) else {
+                                throw WorkbenchError.unprocessable(
+                                    message: "Total request media payload exceeds \(EmbeddingRequestLimits.maxRequestMediaBytes / (1024 * 1024)) MiB"
+                                )
+                            }
+                            guard let decoded = Data(base64Encoded: m.dataBase64) else {
+                                throw WorkbenchError.badRequest("input[\(idx)]: invalid base64 media payload")
+                            }
+                            rawBytes = decoded
+                        } else if let urlStr = m.url, let url = URL(string: urlStr),
+                                  let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" {
+                            let streamBudget = min(capBytes, remainingRequestBytes)
+                            rawBytes = try await RemoteMediaFetcher.fetch(
+                                url: url,
+                                maxBytes: streamBudget,
+                                itemIndex: idx,
+                                kind: m.kind
+                            )
+                        } else {
+                            throw WorkbenchError.badRequest("input[\(idx)]: media source must provide base64 data or http(s) url")
+                        }
+
+                        guard rawBytes.count <= capBytes else {
+                            throw WorkbenchError.unprocessable(
+                                message: "input[\(idx)]: \(m.kind) payload exceeds \(capBytes / (1024 * 1024)) MiB limit"
+                            )
+                        }
+                        totalRequestMediaBytes += rawBytes.count
+                        guard totalRequestMediaBytes <= EmbeddingRequestLimits.maxRequestMediaBytes else {
+                            throw WorkbenchError.unprocessable(
+                                message: "Total request media payload exceeds \(EmbeddingRequestLimits.maxRequestMediaBytes / (1024 * 1024)) MiB"
+                            )
+                        }
+                        let sampling = itemWindowOpts?.sampling ?? .off
+                        parts.append(.media(kind: kind, mimeType: m.mediaType, data: rawBytes, windowSampling: sampling))
+                    }
+                }
+
+                let embInput: EmbeddingInput
+                if item.hasExplicitPromptName {
+                    embInput = EmbeddingInput(
+                        parts: parts,
+                        promptName: item.promptName,
+                        title: nil,
+                        videoWindows: itemWindowOpts,
+                        audioWindows: itemAudioWindowOpts,
+                        visionTokens: visionTokens
+                    )
+                } else {
+                    embInput = EmbeddingInput(
+                        parts: parts,
+                        promptName: nil,
+                        title: nil,
+                        videoWindows: itemWindowOpts,
+                        audioWindows: itemAudioWindowOpts,
+                        visionTokens: visionTokens
+                    )
+                }
+                _ = try embInput.resolvedVideoWindows(itemIndex: idx)
+                _ = try embInput.resolvedAudioWindows(itemIndex: idx)
+                embeddingInputs.append(embInput)
+            }
+
+            try Task.checkCancellation()
+            let inputsCopy = embeddingInputs
             let res: EmbeddingResult
             if usesGPU {
                 res = try await schedulerRef.withGPUEmbeddingLease {

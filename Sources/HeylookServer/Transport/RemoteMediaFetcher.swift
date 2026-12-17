@@ -94,6 +94,11 @@ public enum RemoteMediaFetcher: Sendable {
     /// Validates that `url` uses `http(s)`, has no embedded credentials, and resolves
     /// exclusively to globally routable public IP addresses.
     public static func validatePublicURL(_ url: URL) throws {
+        _ = try resolvePublicAddresses(for: url)
+    }
+
+    /// Resolves `url`'s host to validated globally routable numeric IP literal strings.
+    public static func resolvePublicAddresses(for url: URL) throws -> [String] {
         guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
             throw WorkbenchError.badRequest("Media URL must use http or https scheme")
         }
@@ -113,14 +118,14 @@ public enum RemoteMediaFetcher: Sendable {
             guard isPublicIPv4(literal4) else {
                 throw WorkbenchError.badRequest("Media URL host '\(host)' is not a public IP address")
             }
-            return
+            return [host]
         }
         var literal6 = in6_addr()
         if host.withCString({ inet_pton(AF_INET6, $0, &literal6) }) == 1 {
             guard isPublicIPv6(literal6) else {
                 throw WorkbenchError.badRequest("Media URL host '\(host)' is not a public IP address")
             }
-            return
+            return [host]
         }
 
         if host.lowercased() == "localhost" || host.lowercased().hasSuffix(".localhost") || host.lowercased().hasSuffix(".local") {
@@ -139,22 +144,28 @@ public enum RemoteMediaFetcher: Sendable {
         }
         defer { freeaddrinfo(first) }
 
-        var resolvedCount = 0
+        var resolvedIPs: [String] = []
         var cursor: UnsafeMutablePointer<addrinfo>? = first
         while let current = cursor {
             if let sa = current.pointee.ai_addr {
                 switch Int32(sa.pointee.sa_family) {
                 case AF_INET:
-                    resolvedCount += 1
-                    let sin = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+                    var sin = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
                     guard isPublicIPv4(sin.sin_addr) else {
                         throw WorkbenchError.badRequest("Media URL host '\(host)' resolves to a non-public IP address")
                     }
+                    var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                    if inet_ntop(AF_INET, &sin.sin_addr, &buf, socklen_t(INET_ADDRSTRLEN)) != nil {
+                        resolvedIPs.append(String(decoding: buf.prefix(while: { $0 != 0 }).map { UInt8(bitPattern: $0) }, as: UTF8.self))
+                    }
                 case AF_INET6:
-                    resolvedCount += 1
-                    let sin6 = sa.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee }
+                    var sin6 = sa.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee }
                     guard isPublicIPv6(sin6.sin6_addr) else {
                         throw WorkbenchError.badRequest("Media URL host '\(host)' resolves to a non-public IP address")
+                    }
+                    var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+                    if inet_ntop(AF_INET6, &sin6.sin6_addr, &buf, socklen_t(INET6_ADDRSTRLEN)) != nil {
+                        resolvedIPs.append(String(decoding: buf.prefix(while: { $0 != 0 }).map { UInt8(bitPattern: $0) }, as: UTF8.self))
                     }
                 default:
                     throw WorkbenchError.badRequest("Media URL host '\(host)' resolved to an unsupported address family")
@@ -163,9 +174,41 @@ public enum RemoteMediaFetcher: Sendable {
             cursor = current.pointee.ai_next
         }
 
-        guard resolvedCount > 0 else {
+        guard !resolvedIPs.isEmpty else {
             throw WorkbenchError.badRequest("Media URL host '\(host)' resolved to no addresses")
         }
+        return resolvedIPs
+    }
+
+    private static func isPublicIPLiteral(_ rawAddress: String) -> Bool {
+        let trimmed = rawAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        var addr4 = in_addr()
+        if trimmed.withCString({ inet_pton(AF_INET, $0, &addr4) }) == 1 {
+            return isPublicIPv4(addr4)
+        }
+        var addr6 = in6_addr()
+        if trimmed.withCString({ inet_pton(AF_INET6, $0, &addr6) }) == 1 {
+            return isPublicIPv6(addr6)
+        }
+        return false
+    }
+
+    private static func pinHTTPRequestIfPlaintext(_ request: URLRequest, resolvedIPs: [String]) -> URLRequest {
+        guard let url = request.url,
+              url.scheme?.lowercased() == "http",
+              let originalHost = url.host,
+              let pinnedIP = resolvedIPs.first,
+              pinnedIP != originalHost,
+              var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return request
+        }
+        comps.host = pinnedIP
+        guard let pinnedURL = comps.url else { return request }
+        var pinned = request
+        pinned.url = pinnedURL
+        let hostHeader = url.port.map { "\(originalHost):\($0)" } ?? originalHost
+        pinned.setValue(hostHeader, forHTTPHeaderField: "Host")
+        return pinned
     }
 
     private final class RedirectGuardDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
@@ -187,25 +230,52 @@ public enum RemoteMediaFetcher: Sendable {
             newRequest request: URLRequest,
             completionHandler: @escaping @Sendable (URLRequest?) -> Void
         ) {
-            let decision: URLRequest? = state.withLock { st in
+            let canFollow: Bool = state.withLock { st in
                 if st.hops >= RemoteMediaFetcher.maxRedirects {
                     st.blockedError = WorkbenchError.badRequest("Media URL exceeded maximum redirect count (\(RemoteMediaFetcher.maxRedirects))")
-                    return nil
+                    return false
                 }
-                guard let nextURL = request.url else {
+                st.hops += 1
+                return true
+            }
+            guard canFollow else {
+                completionHandler(nil)
+                return
+            }
+            guard let nextURL = request.url else {
+                state.withLock { st in
                     st.blockedError = WorkbenchError.badRequest("Media URL redirect missing target URL")
-                    return nil
                 }
-                do {
-                    try RemoteMediaFetcher.validatePublicURL(nextURL)
-                    st.hops += 1
-                    return request
-                } catch {
+                completionHandler(nil)
+                return
+            }
+            do {
+                let resolvedIPs = try RemoteMediaFetcher.resolvePublicAddresses(for: nextURL)
+                let pinned = RemoteMediaFetcher.pinHTTPRequestIfPlaintext(request, resolvedIPs: resolvedIPs)
+                completionHandler(pinned)
+            } catch {
+                state.withLock { st in
                     st.blockedError = error
-                    return nil
+                }
+                completionHandler(nil)
+            }
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            didFinishCollecting metrics: URLSessionTaskMetrics
+        ) {
+            for tx in metrics.transactionMetrics {
+                if let remote = tx.remoteAddress, !remote.isEmpty, !RemoteMediaFetcher.isPublicIPLiteral(remote) {
+                    state.withLock { st in
+                        if st.blockedError == nil {
+                            st.blockedError = WorkbenchError.badRequest("Media URL connected to a non-public IP address")
+                        }
+                    }
+                    break
                 }
             }
-            completionHandler(decision)
         }
     }
 
@@ -217,7 +287,7 @@ public enum RemoteMediaFetcher: Sendable {
         itemIndex: Int,
         kind: String
     ) async throws -> Data {
-        try validatePublicURL(url)
+        let resolvedIPs = try resolvePublicAddresses(for: url)
         guard maxBytes > 0 else {
             throw WorkbenchError.unprocessable(
                 message: "input[\(itemIndex)]: \(kind) payload exceeds media size limit"
@@ -234,15 +304,18 @@ public enum RemoteMediaFetcher: Sendable {
 
         let delegate = RedirectGuardDelegate()
         let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
-        defer { session.finishTasksAndInvalidate() }
+        defer { session.invalidateAndCancel() }
 
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
         req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        req = pinHTTPRequestIfPlaintext(req, resolvedIPs: resolvedIPs)
 
         let (asyncBytes, resp): (URLSession.AsyncBytes, URLResponse)
         do {
             (asyncBytes, resp) = try await session.bytes(for: req)
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
             if let blocked = delegate.recordedError {
                 throw blocked
@@ -271,12 +344,18 @@ public enum RemoteMediaFetcher: Sendable {
         }
 
         for try await byte in asyncBytes {
+            if (out.count & 0xFFF) == 0 {
+                try Task.checkCancellation()
+            }
             if out.count >= maxBytes {
                 throw WorkbenchError.unprocessable(
                     message: "input[\(itemIndex)]: \(kind) payload exceeds \(max(1, maxBytes / (1024 * 1024))) MiB limit"
                 )
             }
             out.append(byte)
+        }
+        if let blocked = delegate.recordedError {
+            throw blocked
         }
         return out
     }

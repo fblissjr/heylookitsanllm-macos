@@ -36,13 +36,18 @@ public enum HTTPConnectionHandler {
                 if key == "transfer-encoding", val.lowercased().contains("chunked") {
                     return decodeChunkedBody(in: rawData, from: range.upperBound)?.consumedEndIndex
                 }
-                if key == "content-length", let len = Int(val) {
-                    contentLength = max(0, len)
+                if key == "content-length" {
+                    guard let len = Int(val), len >= 0, len <= maxBufferedRequestBytes else {
+                        return nil
+                    }
+                    contentLength = len
                     break
                 }
             }
         }
-        return range.upperBound + contentLength
+        let (total, overflow) = range.upperBound.addingReportingOverflow(contentLength)
+        guard !overflow, total <= maxBufferedRequestBytes else { return nil }
+        return total
     }
 
     public static func splitTarget(_ rawTarget: String) -> (path: String, queryItems: [URLQueryItem]) {
@@ -95,8 +100,11 @@ public enum HTTPConnectionHandler {
             let lowerKey = key.lowercased()
             if lowerKey == "transfer-encoding", val.lowercased().contains("chunked") {
                 isChunked = true
-            } else if lowerKey == "content-length", let len = Int(val) {
-                contentLength = max(0, len)
+            } else if lowerKey == "content-length" {
+                guard let len = Int(val), len >= 0, len <= maxBufferedRequestBytes else {
+                    return nil
+                }
+                contentLength = len
             } else if lowerKey == "connection" {
                 connectionValue = val.lowercased()
             }
@@ -112,8 +120,10 @@ public enum HTTPConnectionHandler {
             bodyData = decoded.body
             consumedBytes = decoded.consumedEndIndex
         } else {
-            let totalNeeded = bodyStart + contentLength
-            guard buffer.count >= totalNeeded else { return nil }
+            let (totalNeeded, overflow) = bodyStart.addingReportingOverflow(contentLength)
+            guard !overflow, totalNeeded <= maxBufferedRequestBytes, buffer.count >= totalNeeded else {
+                return nil
+            }
             bodyData = buffer.subdata(in: bodyStart..<totalNeeded)
             consumedBytes = totalNeeded
         }
@@ -150,13 +160,15 @@ public enum HTTPConnectionHandler {
             let hexPart = sizeLine.split(separator: ";", maxSplits: 1).first.map {
                 String($0).trimmingCharacters(in: .whitespaces)
             } ?? ""
-            guard let chunkSize = Int(hexPart, radix: 16), chunkSize >= 0 else {
+            guard let chunkSize = Int(hexPart, radix: 16),
+                  chunkSize >= 0,
+                  chunkSize <= maxBufferedRequestBytes else {
                 return nil
             }
             cursor = lineEndRange.upperBound
             if chunkSize == 0 {
                 // Consume optional trailer headers terminated by CRLF (or immediate CRLF if no trailers)
-                if cursor + 2 <= buffer.count && buffer[cursor..<(cursor + 2)] == crlf {
+                if cursor <= buffer.count - 2 && buffer[cursor..<(cursor + 2)] == crlf {
                     return (out, cursor + 2)
                 }
                 if let trailerEnd = buffer.range(of: doubleCRLF, in: cursor..<buffer.count) {
@@ -164,17 +176,62 @@ public enum HTTPConnectionHandler {
                 }
                 return nil
             }
-            guard cursor + chunkSize + 2 <= buffer.count else {
+            let (chunkEnd, ov1) = cursor.addingReportingOverflow(chunkSize)
+            let (nextCursor, ov2) = chunkEnd.addingReportingOverflow(2)
+            guard !ov1, !ov2,
+                  nextCursor <= buffer.count,
+                  out.count <= maxBufferedRequestBytes - chunkSize else {
                 return nil
             }
-            out.append(buffer.subdata(in: cursor..<(cursor + chunkSize)))
-            cursor += chunkSize
-            guard buffer[cursor..<(cursor + 2)] == crlf else {
+            out.append(buffer.subdata(in: cursor..<chunkEnd))
+            cursor = chunkEnd
+            guard buffer[cursor..<nextCursor] == crlf else {
                 return nil
             }
-            cursor += 2
+            cursor = nextCursor
         }
         return nil
+    }
+
+    internal static func declaredFrameExceedsLimit(in buffer: Data) -> Bool {
+        let separator = Data("\r\n\r\n".utf8)
+        guard let range = buffer.range(of: separator) else { return false }
+        let headerData = buffer.subdata(in: 0..<range.lowerBound)
+        let headerText = String(decoding: headerData, as: UTF8.self)
+        let bodyStart = range.upperBound
+        var isChunked = false
+        for line in headerText.components(separatedBy: "\r\n").dropFirst() {
+            let parts = line.split(separator: ":", maxSplits: 1)
+            guard parts.count == 2 else { continue }
+            let key = parts[0].trimmingCharacters(in: .whitespaces).lowercased()
+            let val = parts[1].trimmingCharacters(in: .whitespaces)
+            if key == "transfer-encoding", val.lowercased().contains("chunked") {
+                isChunked = true
+            } else if key == "content-length" {
+                guard let len = Int(val), len >= 0, len <= maxBufferedRequestBytes else {
+                    return true
+                }
+                let (total, overflow) = bodyStart.addingReportingOverflow(len)
+                if overflow || total > maxBufferedRequestBytes {
+                    return true
+                }
+            }
+        }
+        if isChunked {
+            let crlf = Data("\r\n".utf8)
+            if let lineEnd = buffer.range(of: crlf, in: bodyStart..<buffer.count) {
+                let sizeLine = String(decoding: buffer.subdata(in: bodyStart..<lineEnd.lowerBound), as: UTF8.self)
+                let hexPart = sizeLine.split(separator: ";", maxSplits: 1).first.map {
+                    String($0).trimmingCharacters(in: .whitespaces)
+                } ?? ""
+                guard let chunkSize = Int(hexPart, radix: 16),
+                      chunkSize >= 0,
+                      chunkSize <= maxBufferedRequestBytes else {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     internal actor ConnectionBufferActor {
@@ -191,14 +248,20 @@ public enum HTTPConnectionHandler {
             }
         }
 
-        func append(_ data: Data, isComplete: Bool, hadError: Bool) {
+        @discardableResult
+        func append(_ data: Data, isComplete: Bool, hadError: Bool) -> Bool {
             if !overflowed && !data.isEmpty {
-                if buffer.count + data.count > HTTPConnectionHandler.maxBufferedRequestBytes {
+                if data.count > HTTPConnectionHandler.maxBufferedRequestBytes - buffer.count {
                     overflowed = true
                     buffer.removeAll(keepingCapacity: false)
                     activeCancelSignal?.cancel()
                 } else {
                     buffer.append(data)
+                    if HTTPConnectionHandler.declaredFrameExceedsLimit(in: buffer) {
+                        overflowed = true
+                        buffer.removeAll(keepingCapacity: false)
+                        activeCancelSignal?.cancel()
+                    }
                 }
             }
             if isComplete || hadError {
@@ -210,6 +273,7 @@ public enum HTTPConnectionHandler {
             for w in pending {
                 w.resume()
             }
+            return !overflowed && !eof
         }
 
         func nextRequest() async -> (request: ParsedHTTPRequest?, remainingAfterEOF: Data?, overflowed: Bool) {
@@ -269,10 +333,10 @@ public enum HTTPConnectionHandler {
             let data = chunk ?? Data()
             let hadErr = (error != nil)
             Task {
-                await bufferActor.append(data, isComplete: isComplete, hadError: hadErr)
-            }
-            if !isComplete && !hadErr {
-                startSocketReader(on: connection, into: bufferActor)
+                let keepReading = await bufferActor.append(data, isComplete: isComplete, hadError: hadErr)
+                if keepReading && !isComplete && !hadErr {
+                    startSocketReader(on: connection, into: bufferActor)
+                }
             }
         }
     }
@@ -285,12 +349,13 @@ public enum HTTPConnectionHandler {
         while true {
             let next = await bufferActor.nextRequest()
             if next.overflowed {
-                let err = HeylookHTTPResponse.error(
+                var err = HeylookHTTPResponse.error(
                     status: 413,
                     type: "invalid_request_error",
                     message: "Request payload exceeds maximum server buffer limit"
                 )
-                await sendData(serializeHTTPResponse(err), on: connection, cancelSignal: StreamCancellationSignal())
+                err.headers["Connection"] = "close"
+                await sendFinalData(serializeHTTPResponse(err), on: connection)
                 connection.cancel()
                 return
             }
@@ -390,6 +455,22 @@ public enum HTTPConnectionHandler {
             connection.cancel()
         }
         return keepAlive
+    }
+
+    private static func sendFinalData(
+        _ payload: Data,
+        on connection: NWConnection
+    ) async {
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            connection.send(
+                content: payload,
+                contentContext: .finalMessage,
+                isComplete: true,
+                completion: .contentProcessed { _ in
+                    cont.resume()
+                }
+            )
+        }
     }
 
     private static func sendData(
