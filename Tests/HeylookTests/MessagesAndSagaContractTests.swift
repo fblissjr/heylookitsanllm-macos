@@ -945,5 +945,37 @@ struct MessagesAndSagaContractTests {
         #expect(keepReading == false)
         let next = await buf.nextRequest()
         #expect(next.overflowed == true)
+
+        // Multi-chunk body with oversized second chunk triggers immediate overflow
+        let secondChunkHuge = Data("POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n7fffffffffffffff\r\n".utf8)
+        let buf2 = HTTPConnectionHandler.ConnectionBufferActor()
+        let keepReading2 = await buf2.append(secondChunkHuge, isComplete: false, hadError: false)
+        #expect(keepReading2 == false)
+        let next2 = await buf2.nextRequest()
+        #expect(next2.overflowed == true)
+
+        // Pipelined Keep-Alive segment with valid req 1 followed by oversized req 2
+        let pipelined = Data("GET /health HTTP/1.1\r\nHost: localhost\r\n\r\nPOST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: 9223372036854775807\r\n\r\n".utf8)
+        let buf3 = HTTPConnectionHandler.ConnectionBufferActor()
+        _ = await buf3.append(pipelined, isComplete: false, hadError: false)
+        let firstReq = await buf3.nextRequest()
+        #expect(firstReq.request?.path == "/health")
+        #expect(firstReq.overflowed == false)
+        let secondReq = await buf3.nextRequest()
+        #expect(secondReq.overflowed == true)
+    }
+
+    @Test("RemoteMediaFetcher.pinHTTPRequestIfPlaintext brackets IPv6 literals and preserves Host header")
+    func testRemoteMediaFetcherPlaintextIPPinning() throws {
+        let req = URLRequest(url: try #require(URL(string: "http://example.com:8080/media/img.png?v=1")))
+        let (pinned6, ip6) = try RemoteMediaFetcher.pinHTTPRequestIfPlaintext(req, resolvedIPs: ["2606:4700:4700::1111"])
+        #expect(ip6 == "2606:4700:4700::1111")
+        #expect(pinned6.url?.absoluteString == "http://[2606:4700:4700::1111]:8080/media/img.png?v=1")
+        #expect(pinned6.value(forHTTPHeaderField: "Host") == "example.com:8080")
+
+        let (pinned4, ip4) = try RemoteMediaFetcher.pinHTTPRequestIfPlaintext(req, resolvedIPs: ["1.1.1.1"])
+        #expect(ip4 == "1.1.1.1")
+        #expect(pinned4.url?.absoluteString == "http://1.1.1.1:8080/media/img.png?v=1")
+        #expect(pinned4.value(forHTTPHeaderField: "Host") == "example.com:8080")
     }
 }

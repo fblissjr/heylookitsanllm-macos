@@ -219,8 +219,13 @@ public enum HTTPConnectionHandler {
         }
         if isChunked {
             let crlf = Data("\r\n".utf8)
-            if let lineEnd = buffer.range(of: crlf, in: bodyStart..<buffer.count) {
-                let sizeLine = String(decoding: buffer.subdata(in: bodyStart..<lineEnd.lowerBound), as: UTF8.self)
+            var cursor = bodyStart
+            var totalDecoded = 0
+            while cursor < buffer.count {
+                guard let lineEnd = buffer.range(of: crlf, in: cursor..<buffer.count) else {
+                    break
+                }
+                let sizeLine = String(decoding: buffer.subdata(in: cursor..<lineEnd.lowerBound), as: UTF8.self)
                 let hexPart = sizeLine.split(separator: ";", maxSplits: 1).first.map {
                     String($0).trimmingCharacters(in: .whitespaces)
                 } ?? ""
@@ -229,6 +234,24 @@ public enum HTTPConnectionHandler {
                       chunkSize <= maxBufferedRequestBytes else {
                     return true
                 }
+                if chunkSize == 0 {
+                    break
+                }
+                let (newTotal, totalOv) = totalDecoded.addingReportingOverflow(chunkSize)
+                if totalOv || newTotal > maxBufferedRequestBytes {
+                    return true
+                }
+                totalDecoded = newTotal
+                let payloadStart = lineEnd.upperBound
+                let (chunkEnd, ov1) = payloadStart.addingReportingOverflow(chunkSize)
+                let (nextCursor, ov2) = chunkEnd.addingReportingOverflow(2)
+                if ov1 || ov2 {
+                    return true
+                }
+                if nextCursor > buffer.count {
+                    break
+                }
+                cursor = nextCursor
             }
         }
         return false
@@ -279,6 +302,12 @@ public enum HTTPConnectionHandler {
         func nextRequest() async -> (request: ParsedHTTPRequest?, remainingAfterEOF: Data?, overflowed: Bool) {
             while true {
                 if overflowed {
+                    return (nil, nil, true)
+                }
+                if !buffer.isEmpty && HTTPConnectionHandler.declaredFrameExceedsLimit(in: buffer) {
+                    overflowed = true
+                    buffer.removeAll(keepingCapacity: false)
+                    activeCancelSignal?.cancel()
                     return (nil, nil, true)
                 }
                 if let parsed = parseNextRequest(from: buffer) {

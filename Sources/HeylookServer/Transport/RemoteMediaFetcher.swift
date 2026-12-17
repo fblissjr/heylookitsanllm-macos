@@ -193,34 +193,86 @@ public enum RemoteMediaFetcher: Sendable {
         return false
     }
 
-    private static func pinHTTPRequestIfPlaintext(_ request: URLRequest, resolvedIPs: [String]) -> URLRequest {
+    internal static func pinHTTPRequestIfPlaintext(
+        _ request: URLRequest,
+        resolvedIPs: [String]
+    ) throws -> (request: URLRequest, pinnedIP: String?) {
         guard let url = request.url,
               url.scheme?.lowercased() == "http",
               let originalHost = url.host,
               let pinnedIP = resolvedIPs.first,
-              pinnedIP != originalHost,
-              var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
-            return request
+              pinnedIP != originalHost else {
+            return (request, nil)
         }
-        comps.host = pinnedIP
-        guard let pinnedURL = comps.url else { return request }
+        guard var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            throw WorkbenchError.badRequest("Failed to construct pinned media URL")
+        }
+        comps.host = pinnedIP.contains(":") ? "[\(pinnedIP)]" : pinnedIP
+        guard let pinnedURL = comps.url else {
+            throw WorkbenchError.badRequest("Failed to construct pinned media URL")
+        }
         var pinned = request
         pinned.url = pinnedURL
         let hostHeader = url.port.map { "\(originalHost):\($0)" } ?? originalHost
         pinned.setValue(hostHeader, forHTTPHeaderField: "Host")
-        return pinned
+        return (pinned, pinnedIP)
     }
 
     private final class RedirectGuardDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
         private struct State {
             var hops: Int = 0
             var blockedError: Error? = nil
+            var lastPinnedIP: String? = nil
+            var metricsFinished: Bool = false
+            var metricsWaiters: [CheckedContinuation<Void, Never>] = []
         }
 
         private let state = OSAllocatedUnfairLock(initialState: State())
 
         var recordedError: Error? {
             state.withLock { $0.blockedError }
+        }
+
+        func setInitialPinnedIP(_ ip: String?) {
+            state.withLock { $0.lastPinnedIP = ip }
+        }
+
+        private func finishMetrics() {
+            let waiters: [CheckedContinuation<Void, Never>] = state.withLock { st in
+                st.metricsFinished = true
+                let w = st.metricsWaiters
+                st.metricsWaiters.removeAll()
+                return w
+            }
+            for w in waiters {
+                w.resume()
+            }
+        }
+
+        func waitForMetrics(timeoutNanoseconds: UInt64 = 2_000_000_000) async {
+            let alreadyDone = state.withLock { $0.metricsFinished }
+            if alreadyDone { return }
+            let timerTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: timeoutNanoseconds)
+                self?.finishMetrics()
+            }
+            defer { timerTask.cancel() }
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                    let shouldResumeNow: Bool = state.withLock { st in
+                        if st.metricsFinished {
+                            return true
+                        }
+                        st.metricsWaiters.append(cont)
+                        return false
+                    }
+                    if shouldResumeNow {
+                        cont.resume()
+                    }
+                }
+            } onCancel: {
+                self.finishMetrics()
+            }
         }
 
         func urlSession(
@@ -230,13 +282,13 @@ public enum RemoteMediaFetcher: Sendable {
             newRequest request: URLRequest,
             completionHandler: @escaping @Sendable (URLRequest?) -> Void
         ) {
-            let canFollow: Bool = state.withLock { st in
+            let (canFollow, prevPinnedIP): (Bool, String?) = state.withLock { st in
                 if st.hops >= RemoteMediaFetcher.maxRedirects {
                     st.blockedError = WorkbenchError.badRequest("Media URL exceeded maximum redirect count (\(RemoteMediaFetcher.maxRedirects))")
-                    return false
+                    return (false, st.lastPinnedIP)
                 }
                 st.hops += 1
-                return true
+                return (true, st.lastPinnedIP)
             }
             guard canFollow else {
                 completionHandler(nil)
@@ -251,7 +303,21 @@ public enum RemoteMediaFetcher: Sendable {
             }
             do {
                 let resolvedIPs = try RemoteMediaFetcher.resolvePublicAddresses(for: nextURL)
-                let pinned = RemoteMediaFetcher.pinHTTPRequestIfPlaintext(request, resolvedIPs: resolvedIPs)
+                var nextReq = request
+                // Clear any stale pinned Host header on cross-host redirects so virtual-hosted
+                // HTTPS or IP-literal targets don't receive the previous hop's Host.
+                let nextHostNormalized = nextURL.host?.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+                if prevPinnedIP == nil || nextHostNormalized != prevPinnedIP {
+                    nextReq.setValue(nil, forHTTPHeaderField: "Host")
+                }
+                let (pinned, newPinnedIP) = try RemoteMediaFetcher.pinHTTPRequestIfPlaintext(nextReq, resolvedIPs: resolvedIPs)
+                state.withLock { st in
+                    if let newPinnedIP {
+                        st.lastPinnedIP = newPinnedIP
+                    } else if nextHostNormalized != prevPinnedIP {
+                        st.lastPinnedIP = nil
+                    }
+                }
                 completionHandler(pinned)
             } catch {
                 state.withLock { st in
@@ -276,6 +342,15 @@ public enum RemoteMediaFetcher: Sendable {
                     break
                 }
             }
+            finishMetrics()
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            didCompleteWithError error: Error?
+        ) {
+            finishMetrics()
         }
     }
 
@@ -309,14 +384,21 @@ public enum RemoteMediaFetcher: Sendable {
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
         req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        req = pinHTTPRequestIfPlaintext(req, resolvedIPs: resolvedIPs)
+        let (pinnedReq, initialPinnedIP) = try pinHTTPRequestIfPlaintext(req, resolvedIPs: resolvedIPs)
+        req = pinnedReq
+        delegate.setInitialPinnedIP(initialPinnedIP)
 
         let (asyncBytes, resp): (URLSession.AsyncBytes, URLResponse)
         do {
             (asyncBytes, resp) = try await session.bytes(for: req)
         } catch is CancellationError {
             throw CancellationError()
+        } catch let urlErr as URLError where urlErr.code == .cancelled || Task.isCancelled {
+            throw CancellationError()
         } catch {
+            if Task.isCancelled {
+                throw CancellationError()
+            }
             if let blocked = delegate.recordedError {
                 throw blocked
             }
@@ -343,17 +425,34 @@ public enum RemoteMediaFetcher: Sendable {
             out.reserveCapacity(initialCap)
         }
 
-        for try await byte in asyncBytes {
-            if (out.count & 0xFFF) == 0 {
-                try Task.checkCancellation()
+        do {
+            for try await byte in asyncBytes {
+                if (out.count & 0xFFF) == 0 {
+                    try Task.checkCancellation()
+                }
+                if out.count >= maxBytes {
+                    throw WorkbenchError.unprocessable(
+                        message: "input[\(itemIndex)]: \(kind) payload exceeds \(max(1, maxBytes / (1024 * 1024))) MiB limit"
+                    )
+                }
+                out.append(byte)
             }
-            if out.count >= maxBytes {
-                throw WorkbenchError.unprocessable(
-                    message: "input[\(itemIndex)]: \(kind) payload exceeds \(max(1, maxBytes / (1024 * 1024))) MiB limit"
-                )
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let urlErr as URLError where urlErr.code == .cancelled || Task.isCancelled {
+            throw CancellationError()
+        } catch let wbErr as WorkbenchError {
+            throw wbErr
+        } catch {
+            if Task.isCancelled {
+                throw CancellationError()
             }
-            out.append(byte)
+            if let blocked = delegate.recordedError {
+                throw blocked
+            }
+            throw WorkbenchError.badRequest("input[\(itemIndex)]: failed while reading media URL (\(error.localizedDescription))")
         }
+        await delegate.waitForMetrics()
         if let blocked = delegate.recordedError {
             throw blocked
         }
