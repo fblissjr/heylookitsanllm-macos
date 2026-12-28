@@ -68,12 +68,12 @@ Built under `HEYLOOK_ENABLE_NATIVE_MLX=1` (`mlx-swift`, `mlx-swift-lm`, `swift-t
 - **Reply-Only Stop Cutting & Mid-Stream Control**:
   - `buildLlamaServerArgs` intentionally omits user `stop` sequences from the upstream `llama-server` JSON body so the model is never prematurely aborted while inside `<think>...</think>`. Instead, **`StopSequenceFilter`** in `StreamingPipeline.swift` buffers partial suffix matches and cuts **only visible reply `delta.text`**.
   - **`CompletionIDBox`** captures the SSE `"id"` emitted by `llama-server` so `POST /v1/requests/{id}/reasoning-end` can forward `/v1/chat/completions/control` (`reasoning_end`) to interrupt reasoning cleanly and transition to final output.
-  - **`PrefixCacheTracker`** reports truthful `0` prefix hits when no tokenizer count is available rather than inventing cache savings.
+  - **`isPrefixCacheWarm` derivation**: Derived directly from live cache state (`MLXSwiftProvider`: `!runtimeBox.apcCache.isEmpty`; `GGUFSubprocessProvider`: `(lastContextUsed ?? 0) > 0`; `CoreAIProvider`: `false`) rather than maintaining a separate tracker.
 
 ---
 
 ## 3.6 `CoreAIProvider` & `SpeechTranscriptionService`
 
-- **`SpeechTranscriptionService`** (`Sources/HeylookEngines/Speech/SpeechTranscriptionService.swift` + `CohereCoreMLSpeechModel.swift`): Decouples on-device ANE speech recognition from the LLM generation queue, dispatching pure-Swift CoreML ANE Cohere Transcribe 2.0 / 2.0 Nano bundles (`cohere_asr_v2` `.mlmodelc` with Accelerate Slaney log-mel + external KV-cached GQA decoder), `CoreAISpeech.SpeechRecognitionModel` (Parakeet TDT / Whisper `.aimodel` bundles), and Apple's `SpeechAnalyzer` / `SpeechTranscriber`.
+- **`SpeechTranscriptionService`** (`Sources/HeylookEngines/Speech/SpeechTranscriptionService.swift`): Decouples on-device ANE speech recognition from the LLM generation queue, dispatching `CoreAISpeech.SpeechRecognitionModel` (Parakeet TDT / Whisper `.aimodel` bundles) and Apple's `SpeechAnalyzer` / `SpeechTranscriber` (gated behind `FeatureFlags.enableExperimentalASR`, default `false`).
 - **RIFF Subchunk Walking (`decodeRIFFChunksMonoPCM`)**: Walks WAV headers chunk-by-chunk rather than assuming a 44-byte header, safely skipping `FLLR`, `JUNK`, `LIST`, or metadata subchunks to reach exact `fmt ` and `data` audio payloads before 16 kHz mono resampling.
-- **`CoreAIProvider`**: Executes `.aimodel` bundles under `HEYLOOK_ENABLE_COREAI=1` on ANE/CoreML and delegates audio transcription requests directly to `SpeechTranscriptionService`.
+- **`CoreAIProvider`**: Gated behind `FeatureFlags.enableCoreAI` (`HEYLOOK_ENABLE_COREAI=1`, default `false`); executes `.aimodel` bundles on ANE/CoreML and delegates audio transcription requests directly to `SpeechTranscriptionService`.
