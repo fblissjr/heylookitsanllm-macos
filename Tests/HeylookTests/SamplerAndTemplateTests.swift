@@ -617,4 +617,57 @@ struct SamplerAndTemplateTests {
         #expect(mobVision.maxBytes < wsVision.maxBytes)
     }
     #endif
+
+    @Test("HeylookJinjaRenderer supports HuggingFace {% generation %} blocks and extracts depth controls")
+    func testJinjaGenerationBlockAndThinkingControls() throws {
+        let template = """
+        {%- set effort = reasoning_effort if reasoning_effort is defined else 'medium' -%}
+        {%- if effort in ['low', 'medium', 'high'] -%}[effort={{ effort }}]{%- endif -%}
+        {%- for msg in messages -%}
+        {%- if msg.role == 'assistant' -%}{% generation %}<|im_start|>assistant
+        {{ msg.content }}<|im_end|>{% endgeneration %}{%- else -%}<|im_start|>{{ msg.role }}
+        {{ msg.content }}<|im_end|>{%- endif -%}
+        {%- endfor -%}
+        {%- if add_generation_prompt -%}<|im_start|>assistant
+        {%- endif -%}
+        """
+        let rendered = try HeylookJinjaRenderer.render(
+            template: template,
+            context: [
+                "messages": .array([
+                    .object(["role": .string("user"), "content": .string("Hi")]),
+                    .object(["role": .string("assistant"), "content": .string("Hello!")]),
+                ]),
+                "reasoning_effort": .string("high"),
+                "add_generation_prompt": .bool(true),
+            ]
+        )
+        #expect(rendered.contains("[effort=high]"))
+        #expect(rendered.contains("<|im_start|>assistant\nHello!<|im_end|>"))
+        #expect(!rendered.contains("generation"))
+
+        let sandbox = try TestTempSandbox(prefix: "heylook_jinja_gen")
+        defer { sandbox.cleanup() }
+        try template.write(
+            to: sandbox.modelsDir.appendingPathComponent("chat_template.jinja"),
+            atomically: true,
+            encoding: .utf8
+        )
+        try #"{"model_type":"qwen4_moe"}"#.write(
+            to: sandbox.modelsDir.appendingPathComponent("config.json"),
+            atomically: true,
+            encoding: .utf8
+        )
+        let info = ModelTemplateInfo.inspect(modelDirectory: sandbox.modelsDir, modelID: "Qwen4-Test")
+        #expect(info.thinkingControls.depthVariable == "reasoning_effort")
+        #expect(info.thinkingControls.depthValues.contains("low"))
+        #expect(info.thinkingControls.depthValues.contains("high"))
+
+        #expect(throws: JinjaTemplateError.self) {
+            _ = try HeylookJinjaRenderer.render(
+                template: "{% generation %}unclosed",
+                context: [:]
+            )
+        }
+    }
 }

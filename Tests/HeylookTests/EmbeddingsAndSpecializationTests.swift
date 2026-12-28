@@ -1316,4 +1316,93 @@ struct EmbeddingsAndSpecializationTests {
             }
         }
     }
+
+    @Test("SpeculativeReport draftShare, 1-token decode TPS guard, sidecar prefill_step_size/kv_bits/draft_block_size, embedding metadata, and Mistral params.json fail-closed")
+    func testTelemetrySidecarEmbeddingAndMistralConsolidatedGuards() async throws {
+        // 1. SpeculativeReport emittedTokens + draftShare
+        let spec = SpeculativeReport(
+            drafterID: "gemma-4-26B-A4B-it-mtp",
+            mode: "draft-mtp",
+            draftedTokens: 3,
+            acceptedTokens: 3,
+            emittedTokens: 4
+        )
+        #expect(spec.emittedTokens == 4)
+        #expect(abs(spec.draftShare - 0.75) < 1e-6)
+
+        // 2. 1-token decode TPS guard prevents prefill-drain spikes
+        #expect(StreamingPipeline.computeDecodeTokensPerSecond(generatedTokens: 0, postFirstTokenSeconds: 0.0002) == 0.0)
+        #expect(StreamingPipeline.computeDecodeTokensPerSecond(generatedTokens: 1, postFirstTokenSeconds: 0.0002) == 0.0)
+        let steady = StreamingPipeline.computeDecodeTokensPerSecond(generatedTokens: 11, postFirstTokenSeconds: 0.1)
+        #expect(abs(steady - 100.0) < 1e-6)
+
+        // 3. ModelSidecarConfig round-trip for prefill_step_size, kv_bits, draft_block_size
+        let toml = """
+        prefill_step_size = 1024
+        kv_bits = 8
+        draft_block_size = 6
+        """
+        let parsed = ModelSidecarConfig.parseTOML(toml)
+        #expect(parsed.prefillStepSize == 1024)
+        #expect(parsed.kvBits == 8)
+        #expect(parsed.draftBlockSize == 6)
+        let exported = parsed.toExplicitJSONDictionary()
+        #expect(exported["prefill_step_size"] == .int(1024))
+        #expect(exported["kv_bits"] == .int(8))
+        #expect(exported["draft_block_size"] == .int(6))
+        let reparsed = ModelSidecarConfig.parseTOML(parsed.toTOML())
+        #expect(reparsed == parsed)
+
+        // 4. Embedding checkpoint metadata zeroes thinking/reasoning and tags embedding
+        let sandbox = try TestTempSandbox(prefix: "heylook_emb_mistral")
+        defer { sandbox.cleanup() }
+        let fm = FileManager.default
+        let embDir = sandbox.modelsDir.appendingPathComponent("embeddinggemma-2-MLX-BF16", isDirectory: true)
+        try fm.createDirectory(at: embDir, withIntermediateDirectories: true)
+        try #"{"model_type":"embedding_gemma2","architectures":["EmbeddingGemma2Model"]}"#.write(
+            to: embDir.appendingPathComponent("config.json"),
+            atomically: true,
+            encoding: .utf8
+        )
+        try Data("s".utf8).write(to: embDir.appendingPathComponent("model.safetensors"))
+
+        // 5. Mistral consolidated checkpoint (params.json + tekken.json, no config.json) fails closed truthfully
+        let mistralDir = sandbox.modelsDir.appendingPathComponent("NemoChonk-Nano-95B-A7B-Preview-MLX", isDirectory: true)
+        try fm.createDirectory(at: mistralDir, withIntermediateDirectories: true)
+        try #"{"max_seq_len":1048576}"#.write(
+            to: mistralDir.appendingPathComponent("params.json"),
+            atomically: true,
+            encoding: .utf8
+        )
+        try #"{}"#.write(
+            to: mistralDir.appendingPathComponent("tekken.json"),
+            atomically: true,
+            encoding: .utf8
+        )
+        try Data("s".utf8).write(to: mistralDir.appendingPathComponent("consolidated.safetensors"))
+
+        let discovered = HeylookConfig.discoverModels(in: [sandbox.modelsDir])
+        let embDesc = try #require(discovered.first { $0.modelID == "embeddinggemma-2-MLX-BF16" })
+        #expect(embDesc.supportsEmbeddings.value == true)
+        #expect(embDesc.supportsThinking.value == false)
+        #expect(embDesc.supportsThinking.provenance == .notApplicable)
+        #expect(embDesc.reasoningFormat.value == "none")
+        #expect(embDesc.reasoningFormat.provenance == .notApplicable)
+        #expect(embDesc.thinkingControls == nil)
+        #expect(embDesc.tags.contains("embedding"))
+
+        let mistralDesc = try #require(discovered.first { $0.modelID == "NemoChonk-Nano-95B-A7B-Preview-MLX" })
+        let mistralProvider = MLXSwiftProvider(description: mistralDesc)
+        do {
+            try await mistralProvider.preload()
+            Issue.record("Expected Mistral consolidated checkpoint preload to fail closed")
+        } catch let err as ProviderExecutionError {
+            if case .runtimeUnavailable(_, let detail) = err {
+                #expect(detail.contains("params.json"))
+                #expect(detail.contains("tekken.json"))
+            } else {
+                Issue.record("Expected runtimeUnavailable, got \(err)")
+            }
+        }
+    }
 }

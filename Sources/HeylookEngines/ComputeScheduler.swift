@@ -260,8 +260,17 @@ public actor ComputeScheduler {
     private var gpuWaiters: [CheckedContinuation<Void, Never>] = []
     private var activeANETasks: Int = 0
 
-    public init(maxLoadedGPUModels: Int = 3, maxQueueDepth: Int = 2) {
-        self.maxLoadedGPUModels = max(1, maxLoadedGPUModels)
+    public static func hardwareScaledDefaultMaxLoadedGPUModels(
+        workingSetGB: Double = HardwareMemoryMonitor.snapshot().metalRecommendedMaxWorkingSetGB
+    ) -> Int {
+        if workingSetGB >= 128.0 { return 4 }
+        if workingSetGB >= 48.0 { return 3 }
+        if workingSetGB > 0 && workingSetGB < 24.0 { return 1 }
+        return workingSetGB > 0 ? 2 : 3
+    }
+
+    public init(maxLoadedGPUModels: Int? = nil, maxQueueDepth: Int = 2) {
+        self.maxLoadedGPUModels = max(1, maxLoadedGPUModels ?? Self.hardwareScaledDefaultMaxLoadedGPUModels())
         self.maxQueueDepth = max(1, maxQueueDepth)
     }
 

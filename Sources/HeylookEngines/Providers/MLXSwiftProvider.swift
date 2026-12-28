@@ -84,6 +84,23 @@ public actor MLXSwiftProvider: InferenceProvider {
         let maxConstraintTemplates: Int = 16
         #endif
 
+        #if canImport(MLX)
+        private static let hardwareCacheLimitToken: Void = {
+            let workingSetGB = RAMFitCalculator.liveMemorySnapshot().workingSetGB
+            if workingSetGB >= 64.0 {
+                MLX.Memory.cacheLimit = 32 * 1024 * 1024 * 1024
+            } else if workingSetGB >= 16.0 {
+                MLX.Memory.cacheLimit = 4 * 1024 * 1024 * 1024
+            } else {
+                MLX.Memory.cacheLimit = 512 * 1024 * 1024
+            }
+        }()
+
+        static func configureHardwareBufferCacheLimitIfNeeded() {
+            _ = hardwareCacheLimitToken
+        }
+        #endif
+
         func withLock<T>(_ body: () throws -> T) rethrows -> T {
             lock.lock()
             defer { lock.unlock() }
@@ -183,7 +200,23 @@ public actor MLXSwiftProvider: InferenceProvider {
         )
     }
 
+    private static func mistralConsolidatedCheckpointError(modelID: String, dirURL: URL) -> ProviderExecutionError? {
+        let fm = FileManager.default
+        let hasHFConfig = fm.fileExists(atPath: dirURL.appendingPathComponent("config.json").path)
+        let hasParams = fm.fileExists(atPath: dirURL.appendingPathComponent("params.json").path)
+        let hasTekken = fm.fileExists(atPath: dirURL.appendingPathComponent("tekken.json").path)
+        guard !hasHFConfig && (hasParams || hasTekken) else { return nil }
+        return .runtimeUnavailable(
+            modelID: modelID,
+            detail: "Mistral consolidated checkpoint layout (params.json / tekken.json) is not yet supported by upstream mlx-swift-lm; serve via Python heylookitsanllm (RemoteHeylookProvider) or convert to HuggingFace config.json + tokenizer.json."
+        )
+    }
+
     public func preload() async throws {
+        let dirURL = URL(fileURLWithPath: descriptionState.modelPath)
+        if let err = Self.mistralConsolidatedCheckpointError(modelID: modelID, dirURL: dirURL) {
+            throw err
+        }
         #if canImport(MLX) && canImport(MLXLMCommon) && canImport(MLXLLM) && canImport(Tokenizers)
         if Self.hasSafetensorsWeights(at: descriptionState.modelPath) {
             _ = try await ensureContainerLoaded()
@@ -246,6 +279,9 @@ public actor MLXSwiftProvider: InferenceProvider {
 
     public func renderPromptPreview(request: MessagesRequest) async throws -> PromptPreviewResult {
         let dirURL = URL(fileURLWithPath: descriptionState.modelPath)
+        if let err = Self.mistralConsolidatedCheckpointError(modelID: modelID, dirURL: dirURL) {
+            throw err
+        }
         let sidecar = HeylookConfig.loadSidecar(in: dirURL)
         let enableThinking = ModelSpecializationRegistry.resolveThinkingEnabled(
             requestThinking: request.thinking,
@@ -347,6 +383,9 @@ public actor MLXSwiftProvider: InferenceProvider {
         registry: RequestRegistry
     ) -> AsyncThrowingStream<GenerationChunk, Error> {
         let dirURL = URL(fileURLWithPath: descriptionState.modelPath)
+        if let err = Self.mistralConsolidatedCheckpointError(modelID: modelID, dirURL: dirURL) {
+            return AsyncThrowingStream { $0.finish(throwing: err) }
+        }
         self.templateInfo = ModelTemplateInfo.inspect(modelDirectory: dirURL, modelID: modelID)
         let sidecar = HeylookConfig.loadSidecar(in: dirURL)
 
@@ -628,6 +667,10 @@ public actor MLXSwiftProvider: InferenceProvider {
             return loadedContainer
         }
         let dirURL = URL(fileURLWithPath: descriptionState.modelPath)
+        if let err = Self.mistralConsolidatedCheckpointError(modelID: modelID, dirURL: dirURL) {
+            throw err
+        }
+        MLXRuntimeBox.configureHardwareBufferCacheLimitIfNeeded()
         let loader: any TokenizerLoader = HeylookTransformersTokenizerLoader()
         let modelConfig = ModelConfiguration(
             directory: dirURL,
@@ -793,14 +836,30 @@ public actor MLXSwiftProvider: InferenceProvider {
                 genParamsDraft.presencePenalty = Float(presPen)
             }
             let liveMem = RAMFitCalculator.liveMemorySnapshot()
-            if liveMem.workingSetGB >= 64.0 {
+            if let step = sidecar?.prefillStepSize, step > 0 {
+                genParamsDraft.prefill.stepSize = step
+            } else if liveMem.workingSetGB >= 64.0 {
                 genParamsDraft.prefill.stepSize = 2048
+            }
+            if let kvBits = sidecar?.kvBits, (kvBits == 4 || kvBits == 8) {
+                genParamsDraft.kvBits = kvBits
+            }
+            if case .int(let explicitMaxKV) = sidecar?.extraConfig["max_kv_size"], explicitMaxKV > 0 {
+                genParamsDraft.maxKVSize = explicitMaxKV
             }
             genParamsDraft.prefill.progress = { processed, total in
                 eventCont.yield(.progress(processed: processed, total: total))
             }
             let genParams = genParamsDraft
+            let kvConfigKey = "kv\(genParams.kvBits ?? 0)_max\(genParams.maxKVSize ?? 0)"
             let configuredBlockSize = max(2, sidecar?.draftBlockSize ?? 4)
+            let configuredCtxLimit: Int?
+            if let sidecarCtx = sidecar?.ctxSize {
+                configuredCtxLimit = sidecarCtx
+            } else {
+                let descCtx = await self.descriptionState.contextSize
+                configuredCtxLimit = (descCtx.provenance == .configured) ? descCtx.value : nil
+            }
 
             let rendered = try HeylookConfig.renderPromptDetailed(
                 in: modelDirURL,
@@ -852,142 +911,7 @@ public actor MLXSwiftProvider: InferenceProvider {
             }
 
             let summary: ContainerRunSummary = try await container.perform { context in
-                enum PreparedIterator: TokenIteratorProtocol {
-                    case standard(TokenIterator)
-                    case speculative(SpeculativeTokenIterator)
-                    case leviathanMTP(LeviathanMTPTokenIterator)
-                    case standardMTP(MTPSpeculativeTokenIterator)
-
-                    mutating func next() -> Int? {
-                        switch self {
-                        case .standard(var it):
-                            defer { self = .standard(it) }
-                            return it.next()
-                        case .speculative(var it):
-                            defer { self = .speculative(it) }
-                            return it.next()
-                        case .leviathanMTP(var it):
-                            defer { self = .leviathanMTP(it) }
-                            return it.next()
-                        case .standardMTP(var it):
-                            defer { self = .standardMTP(it) }
-                            return it.next()
-                        }
-                    }
-
-                    var maxTokens: Int? {
-                        switch self {
-                        case .standard(let it): it.maxTokens
-                        case .speculative(let it): it.maxTokens
-                        case .leviathanMTP(let it): it.maxTokens
-                        case .standardMTP(let it): it.maxTokens
-                        }
-                    }
-
-                    var tokenCount: Int {
-                        switch self {
-                        case .standard(let it): it.tokenCount
-                        case .speculative(let it): it.tokenCount
-                        case .leviathanMTP(let it): it.tokenCount
-                        case .standardMTP(let it): it.tokenCount
-                        }
-                    }
-
-                    var promptPrefillTime: TimeInterval {
-                        switch self {
-                        case .standard(let it): it.promptPrefillTime
-                        case .speculative(let it): it.promptPrefillTime
-                        case .leviathanMTP(let it): it.promptPrefillTime
-                        case .standardMTP(let it): it.promptPrefillTime
-                        }
-                    }
-
-                    var state: LMOutput.State? {
-                        switch self {
-                        case .standard(let it): it.state
-                        case .speculative(let it): it.state
-                        case .leviathanMTP(let it): it.state
-                        case .standardMTP(let it): it.state
-                        }
-                    }
-
-                    var speculativeDecodingTelemetry: SpeculativeDecodingTelemetry? {
-                        switch self {
-                        case .standard(let it): it.speculativeDecodingTelemetry
-                        case .speculative(let it): it.speculativeDecodingTelemetry
-                        case .leviathanMTP(let it): it.speculativeDecodingTelemetry
-                        case .standardMTP(let it): it.speculativeDecodingTelemetry
-                        }
-                    }
-
-                    var lastLogProbabilities: DeferredTokenLogProbabilities? {
-                        switch self {
-                        case .standard(let it): it.lastLogProbabilities
-                        case .speculative(let it): it.lastLogProbabilities
-                        case .leviathanMTP(let it): it.lastLogProbabilities
-                        case .standardMTP(let it): it.lastLogProbabilities
-                        }
-                    }
-
-                    var evictedTokenCount: Int {
-                        switch self {
-                        case .standard(let it): it.evictedTokenCount
-                        case .speculative(let it): it.evictedTokenCount
-                        case .leviathanMTP(let it): it.evictedTokenCount
-                        case .standardMTP(let it): it.evictedTokenCount
-                        }
-                    }
-
-                    var reasoningTokenCount: Int? {
-                        switch self {
-                        case .standard(let it): it.reasoningTokenCount
-                        case .speculative(let it): it.reasoningTokenCount
-                        case .leviathanMTP(let it): it.reasoningTokenCount
-                        case .standardMTP(let it): it.reasoningTokenCount
-                        }
-                    }
-
-                    mutating func recordEmittedToken(_ token: Int) {
-                        switch self {
-                        case .standard(var it):
-                            it.recordEmittedToken(token)
-                            self = .standard(it)
-                        case .speculative(var it):
-                            it.recordEmittedToken(token)
-                            self = .speculative(it)
-                        case .leviathanMTP(var it):
-                            it.recordEmittedToken(token)
-                            self = .leviathanMTP(it)
-                        case .standardMTP(var it):
-                            it.recordEmittedToken(token)
-                            self = .standardMTP(it)
-                        }
-                    }
-
-                    mutating func discardGeneratedToken() {
-                        switch self {
-                        case .standard(var it):
-                            it.discardGeneratedToken()
-                            self = .standard(it)
-                        case .speculative(var it):
-                            it.discardGeneratedToken()
-                            self = .speculative(it)
-                        case .leviathanMTP(var it):
-                            it.discardGeneratedToken()
-                            self = .leviathanMTP(it)
-                        case .standardMTP(var it):
-                            it.discardGeneratedToken()
-                            self = .standardMTP(it)
-                        }
-                    }
-
-                    mutating func finalizeIfSpeculative() {
-                        if case .leviathanMTP(var it) = self {
-                            it.finalizeUnconsumedLookahead()
-                            self = .leviathanMTP(it)
-                        }
-                    }
-                }
+                MLX.Memory.peakMemory = 0
 
                 var resolvedCIImages: [UserInput.Image] = []
                 var resolvedImagesByTurn: [Int: [UserInput.Image]] = [:]
@@ -1064,6 +988,12 @@ public actor MLXSwiftProvider: InferenceProvider {
 
                 let promptTokenIDs = lmInput.text.tokens.asArray(Int.self)
                 let totalPromptTokens = promptTokenIDs.count
+
+                if let maxCtx = configuredCtxLimit, maxCtx > 0, totalPromptTokens > maxCtx {
+                    throw ProviderExecutionError.invalidRequest(
+                        detail: "Prompt length (\(totalPromptTokens) tokens) exceeds configured ctx_size (\(maxCtx))."
+                    )
+                }
 
                 // Structured output (`response_format`: json_object / json_schema) via MLXGuidedGeneration.
                 // Forces thinking off and bypasses speculative drafting / APC to guarantee grammar validity.
@@ -1231,97 +1161,122 @@ public actor MLXSwiftProvider: InferenceProvider {
                 }
 
                 let probeHybrid = sig.isHybridRecurrentOrSWA
+                let lmHasMedia = (lmInput.image != nil || lmInput.video != nil || lmInput.audio != nil)
                 let apcMatch = box.apcCache.match(
                     promptTokenIDs: promptTokenIDs,
                     mediaSalt: mediaSalt,
-                    isHybridOrSWA: probeHybrid
+                    kvConfigKey: kvConfigKey,
+                    isHybridOrSWA: probeHybrid,
+                    allowsMediaPrefixMatch: context.model is any PreparedInputSplitting
                 )
 
                 let activeCaches: [any KVCache]
                 let effInput: LMInput
                 let reusedTokens: Int
+                let effectiveAPCState: LMOutput.State?
                 if let matchedCaches = apcMatch.caches, apcMatch.reusedPrefixTokens > 0 {
-                    activeCaches = matchedCaches
-                    effInput = LMInput(text: Self.slicePromptText(lmInput.text, from: apcMatch.reusedPrefixTokens))
-                    reusedTokens = apcMatch.reusedPrefixTokens
+                    if lmHasMedia {
+                        if let splitter = context.model as? any PreparedInputSplitting,
+                           let split = splitter.splitPreparedInput(lmInput, droppingFirst: apcMatch.reusedPrefixTokens) {
+                            activeCaches = matchedCaches
+                            effInput = split
+                            reusedTokens = apcMatch.reusedPrefixTokens
+                            effectiveAPCState = apcMatch.state
+                        } else {
+                            activeCaches = try context.model.newCache(parameters: genParams)
+                            effInput = lmInput
+                            reusedTokens = 0
+                            effectiveAPCState = nil
+                        }
+                    } else {
+                        activeCaches = matchedCaches
+                        effInput = LMInput(text: Self.slicePromptText(lmInput.text, from: apcMatch.reusedPrefixTokens))
+                        reusedTokens = apcMatch.reusedPrefixTokens
+                        effectiveAPCState = apcMatch.state
+                    }
                 } else {
                     activeCaches = try context.model.newCache(parameters: genParams)
                     effInput = lmInput
                     reusedTokens = 0
+                    effectiveAPCState = nil
                 }
                 let isHybrid = !activeCaches.allSatisfy(\.isTrimmable)
 
-                // Compose ThinkingControlLogitProcessor for GPU </think>/<channel|> injection
-                let baseProc = genParams.processor()
-                let thinkingProc = ThinkingControlLogitProcessor(
-                    base: baseProc,
-                    requestID: requestID,
-                    reasoningFormat: activeTemplate.reasoningFormat,
-                    thinkingEnabled: enableThinking,
-                    startsInThinking: startsInThinking,
-                    thinkingBudget: effectiveSampling.thinkingBudget,
+                // Compose ThinkingControlLogitProcessor via GenerationComponents (penalties + thinking + suppress tokens).
+                let thinkingDelims = ThinkingControlLogitProcessor.encodeDelimiters(
+                    for: activeTemplate.reasoningFormat,
                     tokenizer: context.tokenizer
                 )
+                let thinkingBudget = effectiveSampling.thinkingBudget
+                let components = GenerationComponents().appendingLogitProcessor {
+                    ThinkingControlLogitProcessor(
+                        base: nil,
+                        requestID: requestID,
+                        openTokenIDs: thinkingDelims.open,
+                        closeTokenIDs: thinkingDelims.close,
+                        thinkingEnabled: enableThinking,
+                        startsInThinking: startsInThinking,
+                        thinkingBudget: thinkingBudget
+                    )
+                }
 
-                let hasMedia = (lmInput.image != nil || lmInput.video != nil || lmInput.audio != nil)
+                let hasMediaInEffInput = (effInput.image != nil || effInput.video != nil || effInput.audio != nil)
                 let allowMMMTP = spec.allowsMTPAfterMultimodalPrefill(sig)
                 let (liveMTP, liveDraftLM) = box.withLock {
                     (box.mtpDrafter, box.draftLanguageModel)
                 }
-                var mutableIter: PreparedIterator
-                if (!hasMedia || allowMMMTP),
-                   let mtp = liveMTP,
-                   mtp.isCompatible(with: context.model) {
-                    if !mtp.requiresGreedySampling,
-                       let leviathan = try? LeviathanMTPTokenIterator(
-                           input: effInput,
-                           mainModel: context.model,
-                           drafter: mtp,
-                           mainCache: activeCaches,
-                           mainState: apcMatch.state,
-                           parameters: genParams,
-                           processor: thinkingProc,
-                           blockSize: configuredBlockSize,
-                           draftMaxContext: sig.draftMaxContext
-                       ) {
-                        mutableIter = .leviathanMTP(leviathan)
-                    } else {
-                        let stdMTP = try MTPSpeculativeTokenIterator(
-                            input: effInput,
-                            mainModel: context.model,
-                            drafter: mtp,
-                            mainCache: activeCaches,
-                            parameters: genParams,
-                            blockSize: configuredBlockSize
-                        )
-                        mutableIter = .standardMTP(stdMTP)
-                    }
-                } else if !hasMedia,
-                          let draftLM = liveDraftLM {
-                    let specIt = try SpeculativeTokenIterator(
+                let withinDraftContext = sig.draftMaxContext.map { totalPromptTokens < $0 } ?? true
+                let iterator: any TokenIteratorProtocol
+                if let diffusionModel = context.model as? any BlockDiffusionLanguageModel {
+                    iterator = try BlockDiffusionTokenIterator(
                         input: effInput,
-                        mainModel: context.model,
-                        draftModel: draftLM,
-                        mainCache: activeCaches,
-                        mainState: apcMatch.state,
+                        model: diffusionModel,
+                        cache: activeCaches,
                         parameters: genParams,
-                        numDraftTokens: max(1, configuredBlockSize - 1)
+                        components: components
                     )
-                    mutableIter = .speculative(specIt)
+                } else if (!hasMediaInEffInput || allowMMMTP),
+                          effectiveAPCState == nil,
+                          withinDraftContext,
+                          let mtp = liveMTP,
+                          mtp.isCompatible(with: context.model),
+                          let mtpIt = try? MTPSpeculativeTokenIterator(
+                              input: effInput,
+                              mainModel: context.model,
+                              drafter: mtp,
+                              mainCache: activeCaches,
+                              parameters: genParams,
+                              blockSize: configuredBlockSize,
+                              components: components
+                          ) {
+                    iterator = mtpIt
+                } else if !hasMediaInEffInput,
+                          reusedTokens == 0,
+                          let draftLM = liveDraftLM,
+                          let specIt = try? SpeculativeTokenIterator(
+                              input: effInput,
+                              mainModel: context.model,
+                              draftModel: draftLM,
+                              mainCache: activeCaches,
+                              mainState: effectiveAPCState,
+                              parameters: genParams,
+                              numDraftTokens: max(1, configuredBlockSize - 1),
+                              components: components
+                          ) {
+                    iterator = specIt
                 } else {
-                    let stdIt = try TokenIterator(
+                    iterator = try TokenIterator(
                         input: effInput,
                         model: context.model,
                         cache: activeCaches,
-                        state: apcMatch.state,
-                        processor: thinkingProc,
-                        sampler: genParams.sampler(),
-                        prefill: genParams.prefill,
-                        maxTokens: genParams.maxTokens
+                        state: effectiveAPCState,
+                        parameters: genParams,
+                        components: components
                     )
-                    mutableIter = .standard(stdIt)
                 }
 
+                let persistentState = iterator.state
+                let preLoopOffset = activeCaches.map(\.offset).min() ?? 0
                 let processedPromptTokens = max(1, totalPromptTokens - reusedTokens)
                 let prefillDuration = max(1e-4, Date.timeIntervalSinceReferenceDate - prefillStart)
                 let prefillTPS = Double(processedPromptTokens) / prefillDuration
@@ -1342,26 +1297,18 @@ public actor MLXSwiftProvider: InferenceProvider {
                     )
                 )
 
-                // Snapshot the prefilled prompt boundary before decode mutates the tail, preserving M-RoPE/model state
-                if policy.snapshottingAtTurnAndSystemBoundaries {
-                    let boundaryOffset = activeCaches.map(\.offset).min() ?? 0
-                    var boundaryTokens: [Int]?
-                    if boundaryOffset <= promptTokenIDs.count {
-                        boundaryTokens = Array(promptTokenIDs.prefix(boundaryOffset))
-                    } else if boundaryOffset == promptTokenIDs.count + 1,
-                              case .leviathanMTP(let leviathan) = mutableIter,
-                              let primed = leviathan.primedTokenID {
-                        boundaryTokens = promptTokenIDs + [primed]
-                    }
-                    if let boundaryTokens, boundaryTokens.count == boundaryOffset {
-                        box.apcCache.recordSnapshot(
-                            tokenIDs: boundaryTokens,
-                            mediaSalt: mediaSalt,
-                            caches: activeCaches,
-                            state: mutableIter.state,
-                            isHybridOrSWA: isHybrid
-                        )
-                    }
+                // Snapshot the prefilled prompt boundary before decode mutates the tail, preserving M-RoPE/model state.
+                if policy.snapshottingAtTurnAndSystemBoundaries,
+                   preLoopOffset > 0,
+                   preLoopOffset <= promptTokenIDs.count {
+                    box.apcCache.recordSnapshot(
+                        tokenIDs: Array(promptTokenIDs.prefix(preLoopOffset)),
+                        mediaSalt: mediaSalt,
+                        kvConfigKey: kvConfigKey,
+                        caches: activeCaches,
+                        state: persistentState,
+                        isHybridOrSWA: isHybrid
+                    )
                 }
 
                 let eosID = context.tokenizer.eosTokenId
@@ -1369,30 +1316,68 @@ public actor MLXSwiftProvider: InferenceProvider {
                 var detokenizer = context.tokenizer.makeStreamingDetokenizer()
                 var emittedTokenIDs: [Int] = []
                 var terminalSteppedTokenID: Int?
-                let decodeStart = Date.timeIntervalSinceReferenceDate
+                var completionInfo: GenerateCompletionInfo?
+                var recordedDeferredBoundary = false
+                let decodeWallStart = Date.timeIntervalSinceReferenceDate
+                var firstTokenWall: TimeInterval?
 
-                while let token = autoreleasepool(invoking: { mutableIter.next() }) {
-                    try Task.checkCancellation()
-                    if let unknownID, token == unknownID {
-                        mutableIter.discardGeneratedToken()
+                let (tokenStream, genTask) = generateTokenTask(
+                    promptTokenCount: effInput.text.tokens.size,
+                    modelConfiguration: context.configuration,
+                    tokenizer: context.tokenizer,
+                    iterator: iterator
+                )
+
+                for await item in tokenStream {
+                    if Task.isCancelled || registry.state(for: requestID).isAborted {
+                        genTask.cancel()
                         break
                     }
-                    if token == eosID || stopIDs.contains(token) {
-                        mutableIter.discardGeneratedToken()
-                        terminalSteppedTokenID = token
-                        break
-                    }
-                    mutableIter.recordEmittedToken(token)
-                    emittedTokenIDs.append(token)
-                    detokenizer.append(token: token)
-                    if let piece = detokenizer.next(), !piece.isEmpty {
-                        eventCont.yield(.rawToken(piece))
-                    }
-                    if let limit = genParams.maxTokens, limit > 0, emittedTokenIDs.count >= limit {
-                        break
+                    switch item {
+                    case .token(let token):
+                        if let unknownID, token == unknownID {
+                            genTask.cancel()
+                            break
+                        }
+                        if token == eosID || stopIDs.contains(token) {
+                            terminalSteppedTokenID = token
+                            genTask.cancel()
+                            break
+                        }
+                        if firstTokenWall == nil {
+                            firstTokenWall = Date.timeIntervalSinceReferenceDate
+                        }
+                        emittedTokenIDs.append(token)
+                        if policy.snapshottingAtTurnAndSystemBoundaries,
+                           !recordedDeferredBoundary,
+                           emittedTokenIDs.count == 1,
+                           preLoopOffset == promptTokenIDs.count + 1 {
+                            recordedDeferredBoundary = true
+                            box.apcCache.recordSnapshot(
+                                tokenIDs: promptTokenIDs + [token],
+                                mediaSalt: mediaSalt,
+                                kvConfigKey: kvConfigKey,
+                                caches: activeCaches,
+                                state: persistentState,
+                                isHybridOrSWA: isHybrid
+                            )
+                        }
+                        detokenizer.append(token: token)
+                        if let piece = detokenizer.next(), !piece.isEmpty {
+                            eventCont.yield(.rawToken(piece))
+                        }
+                        if let limit = genParams.maxTokens, limit > 0, emittedTokenIDs.count >= limit {
+                            genTask.cancel()
+                            break
+                        }
+                    case .info(let info):
+                        completionInfo = info
                     }
                 }
-                mutableIter.finalizeIfSpeculative()
+                // Wait for generateLoopTask to invoke finalizeGeneration() and synchronize stream before reading caches.
+                await genTask.value
+                try Task.checkCancellation()
+
                 if let flushPiece = detokenizer.finish(), !flushPiece.isEmpty {
                     eventCont.yield(.rawToken(flushPiece))
                 }
@@ -1421,21 +1406,28 @@ public actor MLXSwiftProvider: InferenceProvider {
                     box.apcCache.recordSnapshot(
                         tokenIDs: apcRecordedIDs,
                         mediaSalt: mediaSalt,
+                        kvConfigKey: kvConfigKey,
                         caches: activeCaches,
-                        state: mutableIter.state,
+                        state: persistentState,
                         isHybridOrSWA: isHybrid
                     )
                 }
 
-                let decodeDur = max(1e-4, Date.timeIntervalSinceReferenceDate - decodeStart)
-                let genTPS = Double(emittedTokenIDs.count) / decodeDur
+                let postFirstTokenDur = completionInfo?.generateTime
+                    ?? firstTokenWall.map { Date.timeIntervalSinceReferenceDate - $0 }
+                    ?? max(0.0, Date.timeIntervalSinceReferenceDate - decodeWallStart)
+                let genTPS = StreamingPipeline.computeDecodeTokensPerSecond(
+                    generatedTokens: emittedTokenIDs.count,
+                    postFirstTokenSeconds: postFirstTokenDur
+                )
                 let specReport: SpeculativeReport?
-                if let specTel = mutableIter.speculativeDecodingTelemetry, specTel.draftTokenCount > 0 {
+                if let specTel = completionInfo?.speculativeDecodingTelemetry, specTel.draftTokenCount > 0 {
                     specReport = SpeculativeReport(
                         drafterID: specDrafterID,
                         mode: specModeLabel,
                         draftedTokens: specTel.draftTokenCount,
-                        acceptedTokens: specTel.acceptedDraftTokenCount
+                        acceptedTokens: specTel.acceptedDraftTokenCount,
+                        emittedTokens: max(emittedTokenIDs.count, specTel.emittedTokenCount)
                     )
                 } else {
                     specReport = nil
@@ -1490,7 +1482,7 @@ public actor MLXSwiftProvider: InferenceProvider {
 
     private static func mapModelTypeToVLMProcessorClass(_ modelType: String?) -> String? {
         switch modelType?.lowercased() {
-        case "qwen3_5", "qwen3_5_moe", "qwen3_8", "qwen3_8_moe", "qwen3_vl", "qwen3_vl_moe":
+        case "qwen3_5", "qwen3_5_moe", "qwen3_8", "qwen3_8_moe", "qwen3_vl", "qwen3_vl_moe", "qwen4_exp", "qwen4_moe":
             return "Qwen3VLProcessor"
         case "qwen2_5_vl":
             return "Qwen2_5_VLProcessor"
@@ -1502,18 +1494,26 @@ public actor MLXSwiftProvider: InferenceProvider {
             return "Gemma4UnifiedProcessor"
         case "gemma4":
             return "Gemma4Processor"
+        case "diffusion_gemma":
+            return "DiffusionGemma4Processor"
         case "gemma3", "gemma3_text":
             return "Gemma3Processor"
         case "paligemma":
             return "PaliGemmaProcessor"
         case "pixtral":
             return "PixtralProcessor"
+        case "lfm3_vl":
+            return "Lfm3VlProcessor"
         case "lfm2_vl", "lfm2-vl":
             return "Lfm2VlProcessor"
         case "glm_ocr":
             return "Glm46VProcessor"
         case "muse_glimmer":
             return "MuseGlimmerProcessor"
+        case "inkling2", "inkling2_loop":
+            return "Inkling2Processor"
+        case "granite_docling":
+            return "GraniteDoclingProcessor"
         case "idefics3":
             return "Idefics3Processor"
         case "smolvlm":
@@ -1529,14 +1529,11 @@ public actor MLXSwiftProvider: InferenceProvider {
         in dirURL: URL,
         tokenizer: any MLXLMCommon.Tokenizer
     ) async throws -> any UserInputProcessor {
-        let modelType: String? = {
-            let cfgURL = dirURL.appendingPathComponent("config.json")
-            guard let cfgData = try? Data(contentsOf: cfgURL),
-                  let probe = try? JSONDecoder().decode(ConfigModelTypeProbe.self, from: cfgData) else {
-                return nil
-            }
-            return probe.modelType
-        }()
+        let cfgURL = dirURL.appendingPathComponent("config.json")
+        let cfgData = try? Data(contentsOf: cfgURL)
+        let modelType: String? = cfgData.flatMap {
+            (try? JSONDecoder().decode(ConfigModelTypeProbe.self, from: $0))?.modelType
+        }
 
         let candidates = ["preprocessor_config.json", "processor_config.json"]
         for name in candidates {
@@ -1552,6 +1549,26 @@ public actor MLXSwiftProvider: InferenceProvider {
                     processorType: resolvedClass,
                     tokenizer: tokenizer
                 )
+            }
+        }
+        if let cfgData, let modelType {
+            let loadCtx = VLMProcessorLoadingContext(
+                modelId: dirURL.lastPathComponent,
+                modelType: modelType,
+                configurationData: cfgData
+            )
+            let fallbackResolvers: [any VLMProcessorLoadingResolver] = [
+                Qwen35ProcessorLoadingResolver(),
+                Inkling2ProcessorLoadingResolver(),
+            ]
+            for resolver in fallbackResolvers {
+                if let resolved = try? resolver.fallbackProcessorConfiguration(for: loadCtx) {
+                    return try await VLMProcessorTypeRegistry.shared.createModel(
+                        configuration: resolved.data,
+                        processorType: resolved.processorType,
+                        tokenizer: tokenizer
+                    )
+                }
             }
         }
         throw ModelFactoryError.unsupportedProcessorType("missing preprocessor_config/processor_config")

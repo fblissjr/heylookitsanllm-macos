@@ -791,6 +791,8 @@ private struct ASTInspector {
                     walkBlock(body, scopeDeclared: &macroScope)
                 case .doStmt(let expr):
                     walkExpr(expr, scopeDeclared: scopeDeclared)
+                case .generationBlock(let body):
+                    walkBlock(body, scopeDeclared: &scopeDeclared)
                 case .breakStmt, .continueStmt:
                     break
                 }
@@ -974,7 +976,7 @@ private struct ASTInspector {
                         appendStringConstants(from: value)
                     }
                     inspectExpr(value)
-                case .setBlock(_, let body):
+                case .setBlock(_, let body), .generationBlock(let body):
                     inspectBlock(body)
                 case .macroDef(_, let params, let body):
                     for param in params {
@@ -1060,7 +1062,7 @@ private struct ASTInspector {
                             byTarget[targetName, default: []].append(contentsOf: words)
                         }
                     }
-                case .setBlock(_, let body):
+                case .setBlock(_, let body), .generationBlock(let body):
                     walkBlock(body)
                 case .macroDef(_, _, let body):
                     walkBlock(body)
@@ -1869,6 +1871,7 @@ private indirect enum Stmt: Sendable {
     case setBlock(target: String, body: [Stmt])
     case macroDef(name: String, params: [(name: String, defaultVal: Expr?)], body: [Stmt])
     case doStmt(Expr)
+    case generationBlock([Stmt])
     case breakStmt
     case continueStmt
 }
@@ -2026,6 +2029,22 @@ private enum TemplateParser {
                     result.append(.doStmt(try ExprParser.parseFullExpression(rest)))
                     idx += 1
 
+                case "generation":
+                    let rest = dropKeyword("generation", from: trimmed)
+                    guard rest.isEmpty else {
+                        throw JinjaTemplateError.syntaxError("Unexpected arguments in '{% generation \(rest) %}'.")
+                    }
+                    idx += 1
+                    let body = try parseBlock(chunks, idx: &idx, stopKeywords: ["endgeneration"])
+                    guard idx < chunks.count,
+                          case .stmt(let closeRaw) = chunks[idx],
+                          leadingIdentifier(closeRaw.trimmingCharacters(in: .whitespacesAndNewlines)) == "endgeneration"
+                    else {
+                        throw JinjaTemplateError.syntaxError("Unclosed '{% generation %}' block (missing '{% endgeneration %}').")
+                    }
+                    idx += 1
+                    result.append(.generationBlock(body))
+
                 case "break":
                     result.append(.breakStmt)
                     idx += 1
@@ -2034,7 +2053,7 @@ private enum TemplateParser {
                     result.append(.continueStmt)
                     idx += 1
 
-                case "elif", "else", "endif", "endfor", "endset", "endmacro":
+                case "elif", "else", "endif", "endfor", "endset", "endmacro", "endgeneration":
                     throw JinjaTemplateError.syntaxError("Unexpected '{% \(keyword) %}' without matching opening block.")
 
                 default:
@@ -2315,6 +2334,9 @@ private final class TemplateEvaluator {
 
             case .doStmt(let expr):
                 _ = try eval(expr)
+
+            case .generationBlock(let body):
+                try execBlock(body, into: &output)
 
             case .breakStmt:
                 throw LoopSignal.breakLoop

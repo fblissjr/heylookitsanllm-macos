@@ -122,6 +122,7 @@ struct HeylookCLI {
         for m in found {
             let mtpBadge = m.tags.contains("mtp") ? " [MTP]" : ""
             let asrBadge = m.isSpeechRecognizer ? " [ASR]" : ""
+            let embBadge = m.supportsEmbeddings.value ? " [embedding]" : ""
             let visionBadge = m.supportsVision.value ? " [vision]" : ""
             let audioBadge = m.supportsAudio.value ? " [audio]" : ""
             let depthBadge: String
@@ -130,7 +131,7 @@ struct HeylookCLI {
             } else {
                 depthBadge = ""
             }
-            print("- [\(m.provider.rawValue)] \(m.modelID)\(mtpBadge)\(asrBadge)\(visionBadge)\(audioBadge) ctx=\(m.contextSize.value) mem=\(m.estimatedMemoryMB)MB reasoning=\(m.reasoningFormat.value)\(depthBadge) template=\(m.templateSource.value) (\(m.modelPath))")
+            print("- [\(m.provider.rawValue)] \(m.modelID)\(mtpBadge)\(asrBadge)\(embBadge)\(visionBadge)\(audioBadge) ctx=\(m.contextSize.value) mem=\(m.estimatedMemoryMB)MB reasoning=\(m.reasoningFormat.value)\(depthBadge) template=\(m.templateSource.value) (\(m.modelPath))")
         }
     }
 

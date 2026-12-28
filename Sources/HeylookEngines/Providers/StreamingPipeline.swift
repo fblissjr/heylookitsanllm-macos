@@ -1,6 +1,10 @@
 import Foundation
 import HeylookCore
 
+#if canImport(MLX)
+import MLX
+#endif
+
 /// Canonical factory mapping an `EngineDescription` to its concrete `InferenceProvider` actor.
 public enum ProviderFactory {
     public static func makeProvider(
@@ -355,6 +359,26 @@ public enum ProviderStreamEvent: Sendable {
 /// `ReasoningParser` state transitions (`forceEndReasoning()`, `thinkingBudget`), `StripSpecials`,
 /// multi-chunk `StopSequenceFilter`, prefill progress delivery, and `CacheReport` / `SpeculativeReport` assembly.
 public enum StreamingPipeline {
+    /// Computes steady-state post-prefill decode throughput (`(generatedTokens - 1) / seconds`).
+    /// Token #1 is sampled during prefill (`prepare`), so 0 or 1 emitted tokens truthfully report `0.0`.
+    public static func computeDecodeTokensPerSecond(
+        generatedTokens: Int,
+        postFirstTokenSeconds: TimeInterval
+    ) -> Double {
+        let decodeTokens = generatedTokens - 1
+        guard decodeTokens > 0, postFirstTokenSeconds > 1e-5 else { return 0.0 }
+        return Double(decodeTokens) / postFirstTokenSeconds
+    }
+
+    private static func livePeakMemoryGB(previous: Double = 0.0) -> Double {
+        let rssGB = Double(HardwareMemoryMonitor.snapshot().processResidentMB) / 1024.0
+        #if canImport(MLX)
+        let mlxGB = Double(max(MLX.Memory.activeMemory, MLX.Memory.peakMemory)) / 1_073_741_824.0
+        #else
+        let mlxGB = 0.0
+        #endif
+        return max(previous, max(rssGB, mlxGB))
+    }
     public static func transformEventStream(
         requestID: String,
         cacheReport: CacheReport,
@@ -448,7 +472,7 @@ public enum StreamingPipeline {
                 var observedSpecReport = defaultSpeculativeReport
                 var firedReasoningEndHook = false
                 var finalStopReason: StopReason = .endTurn
-                let memGB = Double(HardwareMemoryMonitor.snapshot().processResidentMB) / 1024.0
+                var memGB = Self.livePeakMemoryGB()
 
                 let startWall = Date.timeIntervalSinceReferenceDate
                 var firstTokenWall: TimeInterval?
@@ -487,9 +511,13 @@ public enum StreamingPipeline {
                     } else {
                         nil
                     }
-                    let decodeSecs = max(1e-4, endWall - (firstTokenWall ?? startWall))
-                    let calcTPS = generatedCount > 0 ? (Double(generatedCount) / decodeSecs) : 0.0
-                    return (ttftMs, thinkMs, contentMs, genDurMs, calcTPS)
+                    let decodeTPS = firstTokenWall.map {
+                        Self.computeDecodeTokensPerSecond(
+                            generatedTokens: generatedCount,
+                            postFirstTokenSeconds: endWall - $0
+                        )
+                    } ?? 0.0
+                    return (ttftMs, thinkMs, contentMs, genDurMs, decodeTPS)
                 }
 
                 do {
@@ -506,6 +534,7 @@ public enum StreamingPipeline {
                             let flushedStop = stopFilter.flush()
                             let cleanText = filteredTail + flushedStop
                             accumulatedVisibleText.append(cleanText)
+                            memGB = Self.livePeakMemoryGB(previous: memGB)
                             let timings = buildTimingMetrics()
                             let resolvedCache = sawObservedCache
                                 ? CacheReport(
@@ -686,6 +715,7 @@ public enum StreamingPipeline {
                             observedCacheOutcome = outcome
                             observedCacheCause = cause
                             sawObservedCache = true
+                            memGB = Self.livePeakMemoryGB(previous: memGB)
 
                         case let .telemetry(pTok, cTok, pTPS, gTPS, spec):
                             if let pTok { promptTokens = pTok }
@@ -698,6 +728,7 @@ public enum StreamingPipeline {
                             if let pTPS { promptTPS = pTPS }
                             if let gTPS { generationTPS = gTPS }
                             if let spec { observedSpecReport = spec }
+                            memGB = Self.livePeakMemoryGB(previous: memGB)
                         }
 
                         if let limit = maxTokens, limit > 0, generatedCount >= limit {
@@ -739,6 +770,7 @@ public enum StreamingPipeline {
                         )
                         : cacheReport
                     let timings = buildTimingMetrics()
+                    memGB = Self.livePeakMemoryGB(previous: memGB)
 
                     continuation.yield(
                         GenerationChunk(

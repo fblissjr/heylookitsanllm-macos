@@ -21,6 +21,7 @@ public struct ModelSidecarConfig: Codable, Sendable, Equatable {
     public var specType: String?
     public var draftBlockSize: Int?
     public var kvBits: Int?
+    public var prefillStepSize: Int?
     public var chatTemplate: String?
     public var chatTemplatePath: String?
     public var useSidecarChatTemplate: Bool?
@@ -49,6 +50,7 @@ public struct ModelSidecarConfig: Codable, Sendable, Equatable {
         specType: String? = nil,
         draftBlockSize: Int? = nil,
         kvBits: Int? = nil,
+        prefillStepSize: Int? = nil,
         chatTemplate: String? = nil,
         chatTemplatePath: String? = nil,
         useSidecarChatTemplate: Bool? = nil,
@@ -74,6 +76,7 @@ public struct ModelSidecarConfig: Codable, Sendable, Equatable {
         self.specType = specType
         self.draftBlockSize = draftBlockSize
         self.kvBits = kvBits
+        self.prefillStepSize = prefillStepSize
         self.chatTemplate = chatTemplate
         self.chatTemplatePath = chatTemplatePath
         self.useSidecarChatTemplate = useSidecarChatTemplate
@@ -101,6 +104,7 @@ public struct ModelSidecarConfig: Codable, Sendable, Equatable {
             && lhs.specType == rhs.specType
             && lhs.draftBlockSize == rhs.draftBlockSize
             && lhs.kvBits == rhs.kvBits
+            && lhs.prefillStepSize == rhs.prefillStepSize
             && lhs.chatTemplate == rhs.chatTemplate
             && lhs.chatTemplatePath == rhs.chatTemplatePath
             && lhs.useSidecarChatTemplate == rhs.useSidecarChatTemplate
@@ -178,6 +182,7 @@ public struct ModelSidecarConfig: Codable, Sendable, Equatable {
         config.specType = kv["spec_type"]?.stringValue
         config.draftBlockSize = kv["draft_block_size"]?.intValue
         config.kvBits = kv["kv_bits"]?.intValue
+        config.prefillStepSize = kv["prefill_step_size"]?.intValue
         config.chatTemplate = kv["chat_template"]?.stringValue
         config.chatTemplatePath = kv["chat_template_path"]?.stringValue
         config.useSidecarChatTemplate = kv["use_sidecar_chat_template"]?.boolValue
@@ -257,6 +262,7 @@ public struct ModelSidecarConfig: Codable, Sendable, Equatable {
         if let specType { out["spec_type"] = .string(specType) }
         if let draftBlockSize { out["draft_block_size"] = .int(draftBlockSize) }
         if let kvBits { out["kv_bits"] = .int(kvBits) }
+        if let prefillStepSize { out["prefill_step_size"] = .int(prefillStepSize) }
         if let chatTemplate { out["chat_template"] = .string(chatTemplate) }
         if let chatTemplatePath { out["chat_template_path"] = .string(chatTemplatePath) }
         if let useSidecarChatTemplate { out["use_sidecar_chat_template"] = .bool(useSidecarChatTemplate) }
@@ -301,6 +307,7 @@ public struct ModelSidecarConfig: Codable, Sendable, Equatable {
         if let specType { appendKV("spec_type", .string(specType)) }
         if let draftBlockSize { appendKV("draft_block_size", .int(draftBlockSize)) }
         if let kvBits { appendKV("kv_bits", .int(kvBits)) }
+        if let prefillStepSize { appendKV("prefill_step_size", .int(prefillStepSize)) }
         if let chatTemplate { appendKV("chat_template", .string(chatTemplate)) }
         if let chatTemplatePath { appendKV("chat_template_path", .string(chatTemplatePath)) }
         if let useSidecarChatTemplate { appendKV("use_sidecar_chat_template", .bool(useSidecarChatTemplate)) }
@@ -2446,6 +2453,9 @@ public struct HeylookConfig: Codable, Sendable, Equatable {
         }
 
         var tags = sidecar?.tags ?? []
+        if isEmbedding && !tags.contains("embedding") {
+            tags.append("embedding")
+        }
         if isSpeechBundle {
             if !tags.contains("asr") { tags.append("asr") }
             if !tags.contains("speech") { tags.append("speech") }
@@ -2507,18 +2517,18 @@ public struct HeylookConfig: Codable, Sendable, Equatable {
         let audioField = ProvenanceField(value: hasAudio, provenance: .derived, effect: .reload)
         let embField = ProvenanceField(value: isEmbedding, provenance: .derived, effect: .reload)
         let thinkField = ProvenanceField(
-            value: sidecar?.supportsThinking ?? derivedSupportsThinking,
-            provenance: sidecar?.supportsThinking != nil ? .configured : .derived,
+            value: isEmbedding ? false : (sidecar?.supportsThinking ?? derivedSupportsThinking),
+            provenance: isEmbedding ? .notApplicable : (sidecar?.supportsThinking != nil ? .configured : .derived),
             effect: .perRequest
         )
         let budgetField = ProvenanceField(
-            value: sidecar?.sampling.thinkingBudget,
-            provenance: sidecar?.sampling.thinkingBudget != nil ? .configured : .notApplicable,
+            value: isEmbedding ? nil : sidecar?.sampling.thinkingBudget,
+            provenance: (!isEmbedding && sidecar?.sampling.thinkingBudget != nil) ? .configured : .notApplicable,
             effect: .perRequest
         )
         let reasoningField = ProvenanceField(
-            value: templateInfo.reasoningFormat.wireIdentifier,
-            provenance: .derived,
+            value: isEmbedding ? "none" : templateInfo.reasoningFormat.wireIdentifier,
+            provenance: isEmbedding ? .notApplicable : .derived,
             effect: .reload
         )
         let specDrafterField = ProvenanceField(
@@ -2544,7 +2554,7 @@ public struct HeylookConfig: Codable, Sendable, Equatable {
             supportsThinking: thinkField,
             thinkingBudget: budgetField,
             reasoningFormat: reasoningField,
-            thinkingControls: templateInfo.thinkingControls,
+            thinkingControls: isEmbedding ? nil : templateInfo.thinkingControls,
             templateSource: templateField,
             speculativeDrafter: specDrafterField,
             estimatedMemoryMB: estimatedMB,
