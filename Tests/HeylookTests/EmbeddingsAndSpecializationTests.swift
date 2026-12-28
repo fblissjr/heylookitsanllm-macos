@@ -1244,4 +1244,76 @@ struct EmbeddingsAndSpecializationTests {
         )
         #expect(phResp.status == 400)
     }
+
+    @Test("discoverModels skips nested checkpoint subfolders and non-servable TTS checkpoints, and resolveStructuredSchemaJSON validates response_format")
+    func testDiscoverModelsPruningAndStructuredSchemaResolution() throws {
+        let sandbox = try TestTempSandbox(prefix: "heylook_discover_prune")
+        defer { sandbox.cleanup() }
+        let fm = FileManager.default
+
+        // 1. Valid MLX chat checkpoint with nested component subfolders containing safetensors.
+        let chatDir = sandbox.modelsDir.appendingPathComponent("MyChat-MLX", isDirectory: true)
+        let nestedAudio = chatDir.appendingPathComponent("audio_tokenizer", isDirectory: true)
+        try fm.createDirectory(at: nestedAudio, withIntermediateDirectories: true)
+        try #"{"model_type":"qwen3","num_hidden_layers":2}"#.write(
+            to: chatDir.appendingPathComponent("config.json"),
+            atomically: true,
+            encoding: .utf8
+        )
+        try Data("s".utf8).write(to: chatDir.appendingPathComponent("model.safetensors"))
+        try #"{"model_type":"audio_tokenizer"}"#.write(
+            to: nestedAudio.appendingPathComponent("config.json"),
+            atomically: true,
+            encoding: .utf8
+        )
+        try Data("s".utf8).write(to: nestedAudio.appendingPathComponent("model.safetensors"))
+
+        // 2. Non-servable Qwen3-TTS checkpoint with prosody_axes, speaker_encoder, speech_tokenizer.
+        let ttsDir = sandbox.modelsDir.appendingPathComponent("Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16", isDirectory: true)
+        try fm.createDirectory(at: ttsDir, withIntermediateDirectories: true)
+        try #"{"model_type":"qwen3_tts","architectures":["Qwen3TTSForConditionalGeneration"]}"#.write(
+            to: ttsDir.appendingPathComponent("config.json"),
+            atomically: true,
+            encoding: .utf8
+        )
+        try Data("s".utf8).write(to: ttsDir.appendingPathComponent("model.safetensors"))
+        for sub in ["prosody_axes", "speaker_encoder", "speech_tokenizer"] {
+            let subURL = ttsDir.appendingPathComponent(sub, isDirectory: true)
+            try fm.createDirectory(at: subURL, withIntermediateDirectories: true)
+            try #"{"model_type":"sub"}"#.write(
+                to: subURL.appendingPathComponent("config.json"),
+                atomically: true,
+                encoding: .utf8
+            )
+            try Data("s".utf8).write(to: subURL.appendingPathComponent("model.safetensors"))
+        }
+
+        let discovered = HeylookConfig.discoverModels(in: [sandbox.modelsDir])
+        let ids = discovered.map(\.modelID)
+        #expect(ids == ["MyChat-MLX"])
+
+        // 3. resolveStructuredSchemaJSON covers text, json_object, json_schema, and missing schema error.
+        #expect(try MLXSwiftProvider.resolveStructuredSchemaJSON(for: nil) == nil)
+        #expect(try MLXSwiftProvider.resolveStructuredSchemaJSON(for: ResponseFormat(type: "text")) == nil)
+        #expect(try MLXSwiftProvider.resolveStructuredSchemaJSON(for: ResponseFormat(type: "json_object")) == #"{"type":"object"}"#)
+        let schemaVal: JSONValue = .object([
+            "type": .string("object"),
+            "properties": .object(["status": .object(["type": .string("string")])]),
+            "required": .array([.string("status")]),
+        ])
+        let resolved = try MLXSwiftProvider.resolveStructuredSchemaJSON(
+            for: ResponseFormat(type: "json_schema", jsonSchema: .init(name: "ping", schema: schemaVal, strict: true))
+        )
+        #expect(resolved?.contains("\"required\":[\"status\"]") == true)
+        do {
+            _ = try MLXSwiftProvider.resolveStructuredSchemaJSON(for: ResponseFormat(type: "json_schema"))
+            Issue.record("Expected missing json_schema.schema to throw")
+        } catch let err as ProviderExecutionError {
+            if case .invalidRequest = err {
+                // expected
+            } else {
+                Issue.record("Expected invalidRequest, got \(err)")
+            }
+        }
+    }
 }

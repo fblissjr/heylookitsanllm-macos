@@ -19,6 +19,10 @@ import Tokenizers
 import MLXVLM
 #endif
 
+#if canImport(MLXGuidedGeneration)
+import MLXGuidedGeneration
+#endif
+
 /// Tier 1 Provider: In-process MLX Swift (`mlx-swift` + `mlx-swift-lm`) with multi-branch `APCSnapshotCache`,
 /// bounded LRU `VisionFeatureCache`, lossless Leviathan MTP rejection sampling (`Gemma4Specialization`),
 /// GPU closing-thinking token injection, `chat_template.heylook.jinja` VLM/LLM parity, `response_format`
@@ -69,6 +73,15 @@ public actor MLXSwiftProvider: InferenceProvider {
         var mtpDrafter: (any MTPDrafterModel)?
         var draftLanguageModel: (any LanguageModel)?
         var didAttemptDrafterLoad: Bool = false
+        #if canImport(MLXGuidedGeneration)
+        var grammarTokenizer: GrammarTokenizer?
+        var closingBias: MLXArray?
+        var whitespaceBias: MLXArray?
+        var whitespaceTokenIDs: Set<Int> = []
+        var constraintTemplates: [String: GrammarConstraint] = [:]
+        var constraintOrder: [String] = []
+        let maxConstraintTemplates: Int = 16
+        #endif
     }
     private var loadedContainer: ModelContainer?
     private var loadedTokenizer: (any MLXLMCommon.Tokenizer)?
@@ -210,6 +223,14 @@ public actor MLXSwiftProvider: InferenceProvider {
         runtimeBox.mtpDrafter = nil
         runtimeBox.draftLanguageModel = nil
         runtimeBox.didAttemptDrafterLoad = false
+        #if canImport(MLXGuidedGeneration)
+        runtimeBox.grammarTokenizer = nil
+        runtimeBox.closingBias = nil
+        runtimeBox.whitespaceBias = nil
+        runtimeBox.whitespaceTokenIDs = []
+        runtimeBox.constraintTemplates.removeAll()
+        runtimeBox.constraintOrder.removeAll()
+        #endif
         #endif
     }
 
@@ -360,7 +381,13 @@ public actor MLXSwiftProvider: InferenceProvider {
         }
 
         // Honor response_format rejections (400): Harmony / channel-hop / diffusion / continuation
-        if let rf = request.responseFormat, rf.type != "text" {
+        let structuredSchemaJSON: String?
+        do {
+            structuredSchemaJSON = try Self.resolveStructuredSchemaJSON(for: request.responseFormat)
+        } catch {
+            return AsyncThrowingStream { $0.finish(throwing: error) }
+        }
+        if structuredSchemaJSON != nil {
             if isDiffusionCheckpoint {
                 let err = ProviderExecutionError.invalidRequest(
                     detail: "response_format is not supported for diffusion models."
@@ -391,11 +418,12 @@ public actor MLXSwiftProvider: InferenceProvider {
         kvSession.cachedTokenCount = cacheReport.cachedTokens
         kvSession.sliceTruncations = prefixCache.branchTruncationsCount
 
-        let enableThinking = ModelSpecializationRegistry.resolveThinkingEnabled(
+        let rawEnableThinking = ModelSpecializationRegistry.resolveThinkingEnabled(
             requestThinking: effectiveSampling.thinking ?? request.thinking,
             sidecarThinking: sidecar?.supportsThinking,
             modelCapable: descriptionState.supportsThinking.value
         )
+        let enableThinking = (structuredSchemaJSON != nil) ? false : rawEnableThinking
         let resolvedStops = effectiveSampling.stopSequences ?? request.stopSequences ?? []
 
         #if canImport(MLX) && canImport(MLXLMCommon) && canImport(MLXLLM) && canImport(Tokenizers)
@@ -407,6 +435,7 @@ public actor MLXSwiftProvider: InferenceProvider {
                 cacheReport: cacheReport,
                 enableThinking: enableThinking,
                 isContinuation: isContinuation,
+                structuredSchemaJSON: structuredSchemaJSON,
                 stopSequences: resolvedStops,
                 placement: placement,
                 registry: registry
@@ -425,6 +454,39 @@ public actor MLXSwiftProvider: InferenceProvider {
             )
         return AsyncThrowingStream { continuation in
             continuation.finish(throwing: missingError)
+        }
+    }
+
+    /// Resolves a `ResponseFormat` into a UTF-8 JSON Schema string for `MLXGuidedGeneration`,
+    /// returning `nil` for absent or `"text"` formats and throwing `invalidRequest` on invalid specs.
+    public static func resolveStructuredSchemaJSON(for responseFormat: ResponseFormat?) throws -> String? {
+        guard let rf = responseFormat, rf.type != "text" else {
+            return nil
+        }
+        switch rf.type {
+        case "json_object":
+            if case .object = rf.schema, let schema = rf.schema {
+                let data = try JSONSerialization.data(withJSONObject: schema.toFoundationObject(), options: [.sortedKeys])
+                return String(data: data, encoding: .utf8) ?? #"{"type":"object"}"#
+            }
+            return #"{"type":"object"}"#
+        case "json_schema":
+            guard let schema = rf.jsonSchema?.schema, case .object = schema else {
+                throw ProviderExecutionError.invalidRequest(
+                    detail: #"response_format type "json_schema" needs non-null json_schema.schema"#
+                )
+            }
+            let data = try JSONSerialization.data(withJSONObject: schema.toFoundationObject(), options: [.sortedKeys])
+            guard let text = String(data: data, encoding: .utf8) else {
+                throw ProviderExecutionError.invalidRequest(
+                    detail: #"response_format json_schema.schema could not be encoded as UTF-8 JSON"#
+                )
+            }
+            return text
+        default:
+            throw ProviderExecutionError.invalidRequest(
+                detail: "Unsupported response_format.type '\(rf.type)'"
+            )
         }
     }
 
@@ -640,6 +702,7 @@ public actor MLXSwiftProvider: InferenceProvider {
         cacheReport: CacheReport,
         enableThinking: Bool,
         isContinuation: Bool,
+        structuredSchemaJSON: String?,
         stopSequences: [String],
         placement: ComputePlacement,
         registry: RequestRegistry
@@ -963,6 +1026,163 @@ public actor MLXSwiftProvider: InferenceProvider {
                 }
 
                 let promptTokenIDs = lmInput.text.tokens.asArray(Int.self)
+                let totalPromptTokens = promptTokenIDs.count
+
+                // Structured output (`response_format`: json_object / json_schema) via MLXGuidedGeneration.
+                // Forces thinking off and bypasses speculative drafting / APC to guarantee grammar validity.
+                if let schemaJSON = structuredSchemaJSON {
+                    #if canImport(MLXGuidedGeneration)
+                    let grammarTokenizer: GrammarTokenizer
+                    let closingBias: MLXArray
+                    let whitespaceBias: MLXArray
+                    let whitespaceTokenIDs: Set<Int>
+                    do {
+                        if let cachedTok = box.grammarTokenizer,
+                           let cachedClose = box.closingBias,
+                           let cachedWS = box.whitespaceBias {
+                            grammarTokenizer = cachedTok
+                            closingBias = cachedClose
+                            whitespaceBias = cachedWS
+                            whitespaceTokenIDs = box.whitespaceTokenIDs
+                        } else {
+                            let vocab = TokenizerVocabExtractor.extractForGrammar(from: context.tokenizer)
+                            let builtTok = try GrammarTokenizer(
+                                vocab: vocab.vocab,
+                                vocabType: vocab.vocabType,
+                                eosTokenId: Int32(context.tokenizer.eosTokenId ?? 0)
+                            )
+                            let builtClose = ClosingTokenBias.compute(
+                                tokenizer: context.tokenizer,
+                                eosTokenId: context.tokenizer.eosTokenId
+                            )
+                            let (builtWS, builtWSIDs) = WhitespaceTokenBias.compute(tokenizer: context.tokenizer)
+                            box.grammarTokenizer = builtTok
+                            box.closingBias = builtClose
+                            box.whitespaceBias = builtWS
+                            box.whitespaceTokenIDs = builtWSIDs
+                            grammarTokenizer = builtTok
+                            closingBias = builtClose
+                            whitespaceBias = builtWS
+                            whitespaceTokenIDs = builtWSIDs
+                        }
+                    } catch {
+                        throw ProviderExecutionError.invalidRequest(
+                            detail: "Failed to initialize grammar tokenizer for response_format: \(error)"
+                        )
+                    }
+
+                    let constraint: GrammarConstraint
+                    do {
+                        if let template = box.constraintTemplates[schemaJSON] {
+                            box.constraintOrder.removeAll { $0 == schemaJSON }
+                            box.constraintOrder.append(schemaJSON)
+                            constraint = try template.freshMatcher()
+                        } else {
+                            let template = try GrammarConstraint(
+                                tokenizer: grammarTokenizer,
+                                jsonSchema: schemaJSON,
+                                fastForward: true,
+                                hostTokenizer: context.tokenizer
+                            )
+                            box.constraintTemplates[schemaJSON] = template
+                            box.constraintOrder.append(schemaJSON)
+                            while box.constraintOrder.count > box.maxConstraintTemplates {
+                                let evicted = box.constraintOrder.removeFirst()
+                                box.constraintTemplates.removeValue(forKey: evicted)
+                            }
+                            constraint = try template.freshMatcher()
+                        }
+                    } catch let gErr as GrammarError {
+                        switch gErr {
+                        case .invalidJSONSchema(let msg), .constraintCompilationFailed(let msg):
+                            throw ProviderExecutionError.invalidRequest(detail: "Invalid response_format schema: \(msg)")
+                        default:
+                            throw ProviderExecutionError.invalidRequest(detail: "response_format grammar error: \(gErr)")
+                        }
+                    }
+
+                    let maxToks = genParams.maxTokens ?? SamplerCascade.defaultMaxTokens
+                    let structuralReserve = CompletionReserve.estimate(
+                        schemaJSON: schemaJSON,
+                        tokenizer: context.tokenizer
+                    )
+                    let completionReserve = Swift.max(structuralReserve * 3, maxToks / 4)
+                    let hardReserve = Swift.min(maxToks / 2, structuralReserve * 8)
+
+                    let prefillDuration = max(1e-4, Date.timeIntervalSinceReferenceDate - prefillStart)
+                    let prefillTPS = Double(max(1, totalPromptTokens)) / prefillDuration
+                    eventCont.yield(
+                        .cacheDetail(
+                            promptTokens: totalPromptTokens,
+                            cachedTokens: 0,
+                            outcome: .miss,
+                            cause: "structured_output"
+                        )
+                    )
+                    eventCont.yield(
+                        .telemetry(
+                            promptTokens: totalPromptTokens,
+                            cachedTokens: 0,
+                            promptTPS: prefillTPS
+                        )
+                    )
+
+                    let decodeStart = Date.timeIntervalSinceReferenceDate
+                    var emittedCount = 0
+                    do {
+                        emittedCount = try GuidedGenerationLoop.run(
+                            input: lmInput,
+                            context: context,
+                            constraint: constraint,
+                            maxTokens: maxToks,
+                            vocabSize: grammarTokenizer.vocabSize,
+                            completionReserve: completionReserve,
+                            hardReserve: hardReserve,
+                            closingBias: closingBias,
+                            whitespaceBias: whitespaceBias,
+                            whitespaceTokenIDs: whitespaceTokenIDs,
+                            logitProcessor: genParams.processor(),
+                            logitSampler: genParams.sampler(),
+                            prefill: genParams.prefill
+                        ) { piece in
+                            if !piece.isEmpty {
+                                eventCont.yield(.rawToken(piece))
+                            }
+                            return !Task.isCancelled
+                        }
+                    } catch GuidedGenerationError.incompleteOutput {
+                        emittedCount = maxToks
+                    } catch let gErr as GrammarError {
+                        throw ProviderExecutionError.runtimeUnavailable(
+                            modelID: self.modelID,
+                            detail: "Guided generation error: \(gErr)"
+                        )
+                    }
+                    try Task.checkCancellation()
+                    let decodeDur = max(1e-4, Date.timeIntervalSinceReferenceDate - decodeStart)
+                    let genTPS = Double(emittedCount) / decodeDur
+                    eventCont.yield(
+                        .telemetry(
+                            promptTokens: totalPromptTokens,
+                            cachedTokens: 0,
+                            promptTPS: prefillTPS,
+                            generationTPS: genTPS,
+                            speculativeReport: nil
+                        )
+                    )
+                    return ContainerRunSummary(
+                        reusedTokens: 0,
+                        didTrim: false,
+                        isHybrid: sig.isHybridRecurrentOrSWA,
+                        fullSequenceCount: totalPromptTokens + emittedCount
+                    )
+                    #else
+                    throw ProviderExecutionError.invalidRequest(
+                        detail: "response_format requires MLXGuidedGeneration, which is not linked in this build."
+                    )
+                    #endif
+                }
+
                 let probeHybrid = sig.isHybridRecurrentOrSWA
                 let apcMatch = box.apcCache.match(
                     promptTokenIDs: promptTokenIDs,
@@ -1052,7 +1272,6 @@ public actor MLXSwiftProvider: InferenceProvider {
                     mutableIter = .standard(stdIt)
                 }
 
-                let totalPromptTokens = promptTokenIDs.count
                 let processedPromptTokens = max(1, totalPromptTokens - reusedTokens)
                 let prefillDuration = max(1e-4, Date.timeIntervalSinceReferenceDate - prefillStart)
                 let prefillTPS = Double(processedPromptTokens) / prefillDuration

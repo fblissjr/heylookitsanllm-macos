@@ -78,9 +78,6 @@ if enableNativeMLX {
         .product(name: "Transformers", package: "swift-transformers"),
     ]
     embeddingsDependencies.append(contentsOf: sharedMLXProducts)
-    embeddingsDependencies.append(
-        .product(name: "MLXEmbedders", package: "mlx-swift-lm")
-    )
     enginesDependencies.append(contentsOf: sharedMLXProducts)
     enginesDependencies.append(
         .product(name: "MLXGuidedGeneration", package: "mlx-swift-lm")

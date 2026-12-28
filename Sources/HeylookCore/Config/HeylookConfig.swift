@@ -1797,6 +1797,56 @@ public struct HeylookConfig: Codable, Sendable, Equatable {
         return Self.discoverModels(in: folderURLs, explicitModels: explicitModels)
     }
 
+    /// Returns true when `dir` directly contains root-level model weight assets (non-recursive).
+    private static func directoryHasRootCheckpointAssets(
+        _ dir: URL,
+        fm: FileManager,
+        drafterSubfolderNames: Set<String>
+    ) -> Bool {
+        guard let items = try? fm.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return false
+        }
+        var hasMetadata = false
+        var hasCoreAIBundle = false
+        var hasWhisperEnc = false
+        var hasWhisperDec = false
+        for item in items {
+            let name = item.lastPathComponent
+            let lower = name.lowercased()
+            let ext = item.pathExtension.lowercased()
+            if lower == "model.safetensors.index.json" || lower == "consolidated.safetensors.index.json" {
+                return true
+            }
+            if ext == "safetensors" {
+                return true
+            }
+            if ext == "gguf" {
+                if !lower.contains("mmproj")
+                    && !lower.hasPrefix("mtp-")
+                    && !lower.hasPrefix("dflash-")
+                    && !lower.hasPrefix("dspark-")
+                    && !lower.hasPrefix("eagle3-")
+                    && !lower.contains("-dspark-") {
+                    return true
+                }
+            }
+            if lower == "metadata.json" {
+                hasMetadata = true
+            } else if lower == "encoder.aimodel" {
+                hasWhisperEnc = true
+            } else if lower == "decoder.aimodel" {
+                hasWhisperDec = true
+            } else if (ext == "aimodel" || ext == "mlmodelc") && !drafterSubfolderNames.contains(lower) {
+                hasCoreAIBundle = true
+            }
+        }
+        return (hasMetadata && hasCoreAIBundle) || (hasWhisperEnc && hasWhisperDec)
+    }
+
     /// Scans `scanFolders` for `.safetensors` (MLX), `.aimodel` / `.mlmodelc` (CoreAI / ANE),
     /// and `.gguf` (llama-server) model directories, merging any `model.heylook.toml` sidecar
     /// as well as explicit `[[models]]` entries from `heylook.toml`.
@@ -1818,7 +1868,37 @@ public struct HeylookConfig: Codable, Sendable, Equatable {
             ) else { continue }
 
             var visitedDirs = Set<String>()
+            var claimedCheckpointDirs = Set<String>()
+            let expandedRootStdPath = expandedRoot.standardizedFileURL.path
             for case let url as URL in enumerator {
+                let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+                let stdPath = url.standardizedFileURL.path
+                let parentPath = url.deletingLastPathComponent().standardizedFileURL.path
+
+                if isDir {
+                    if claimedCheckpointDirs.contains(where: { parentPath == $0 || parentPath.hasPrefix($0 + "/") }) {
+                        enumerator.skipDescendants()
+                        continue
+                    }
+                    let dirNameLower = url.lastPathComponent.lowercased()
+                    if drafterSubfolderNames.contains(dirNameLower) {
+                        enumerator.skipDescendants()
+                        continue
+                    }
+                    if url.pathExtension.lowercased() != "aimodel"
+                        && url.pathExtension.lowercased() != "mlmodelc"
+                        && directoryHasRootCheckpointAssets(url, fm: fm, drafterSubfolderNames: drafterSubfolderNames) {
+                        claimedCheckpointDirs.insert(stdPath)
+                        continue
+                    }
+                    if url.pathExtension.lowercased() != "aimodel"
+                        && url.pathExtension.lowercased() != "mlmodelc" {
+                        continue
+                    }
+                } else if claimedCheckpointDirs.contains(where: { parentPath.hasPrefix($0 + "/") }) {
+                    continue
+                }
+
                 let ext = url.pathExtension.lowercased()
                 let candidateDir: URL
                 let detectedProvider: EngineProviderKind
@@ -1872,6 +1952,9 @@ public struct HeylookConfig: Codable, Sendable, Equatable {
                 let dirPath = candidateDir.standardizedFileURL.path
                 guard !visitedDirs.contains(dirPath) else { continue }
                 visitedDirs.insert(dirPath)
+                if dirPath != expandedRootStdPath {
+                    claimedCheckpointDirs.insert(dirPath)
+                }
 
                 let dirLower = candidateDir.lastPathComponent.lowercased()
                 if drafterSubfolderNames.contains(dirLower)
@@ -1884,11 +1967,19 @@ public struct HeylookConfig: Codable, Sendable, Equatable {
 
                 let configJSON = loadJSONDictionary(at: candidateDir.appendingPathComponent("config.json"))
                 let modelTypeLower = (configJSON?["model_type"] as? String)?.lowercased() ?? ""
-                if modelTypeLower == "gemma4_assistant" || modelTypeLower.hasSuffix("_assistant") {
+                if modelTypeLower == "gemma4_assistant"
+                    || modelTypeLower.hasSuffix("_assistant")
+                    || modelTypeLower == "qwen3_tts"
+                    || modelTypeLower.hasSuffix("_tts") {
                     continue
                 }
                 if let archs = configJSON?["architectures"] as? [String],
-                   archs.contains(where: { $0.localizedCaseInsensitiveContains("assistant") || $0 == "D1Model" }) {
+                   archs.contains(where: {
+                       $0.localizedCaseInsensitiveContains("assistant")
+                           || $0 == "D1Model"
+                           || $0.localizedCaseInsensitiveContains("Qwen3TTS")
+                           || $0.localizedCaseInsensitiveContains("Diffusion")
+                   }) {
                     continue
                 }
                 if configJSON?["mtp_num_layers"] != nil && configJSON?["num_hidden_layers"] == nil {

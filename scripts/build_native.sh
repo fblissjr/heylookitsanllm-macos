@@ -150,15 +150,35 @@ fi
 cd "${REPO_ROOT}"
 
 refresh_latest_source_packages() {
+  local resolved="${REPO_ROOT}/Package.resolved"
+  local backup=""
   if [[ "${HEYLOOK_LATEST_SOURCE}" == "1" && "${PULL_LATEST}" == "1" ]]; then
     echo "==> [source] Pulling latest upstream 'main' commits from GitHub (HEYLOOK_LATEST_SOURCE=1)..." >&2
-    rm -f "${REPO_ROOT}/Package.resolved"
-    xcrun swift package --package-path "${REPO_ROOT}" update >&2
-  elif [[ "${HEYLOOK_LATEST_SOURCE}" == "0" && -f "${REPO_ROOT}/Package.resolved" ]]; then
-    if grep -q '"branch" : "main"' "${REPO_ROOT}/Package.resolved" 2>/dev/null; then
+    if [[ -f "${resolved}" ]]; then
+      backup="$(mktemp -t heylook-package-resolved.XXXXXX)"
+      cp "${resolved}" "${backup}"
+    fi
+    rm -f "${resolved}"
+    if ! xcrun swift package --package-path "${REPO_ROOT}" update >&2; then
+      if [[ -n "${backup}" && -f "${backup}" ]]; then
+        mv -f "${backup}" "${resolved}"
+        echo "==> [source] Restored previous Package.resolved after update failure." >&2
+      fi
+      return 1
+    fi
+    [[ -n "${backup}" ]] && rm -f "${backup}"
+  elif [[ "${HEYLOOK_LATEST_SOURCE}" == "0" && -f "${resolved}" ]]; then
+    if grep -q '"branch" : "main"' "${resolved}" 2>/dev/null; then
       echo "==> [pinned] Resetting branch-tracked Package.resolved to pinned revisions..." >&2
-      rm -f "${REPO_ROOT}/Package.resolved"
-      xcrun swift package --package-path "${REPO_ROOT}" resolve >&2
+      backup="$(mktemp -t heylook-package-resolved.XXXXXX)"
+      cp "${resolved}" "${backup}"
+      rm -f "${resolved}"
+      if ! xcrun swift package --package-path "${REPO_ROOT}" resolve >&2; then
+        mv -f "${backup}" "${resolved}"
+        echo "==> [pinned] Restored previous Package.resolved after resolve failure." >&2
+        return 1
+      fi
+      rm -f "${backup}"
     fi
   fi
 }
