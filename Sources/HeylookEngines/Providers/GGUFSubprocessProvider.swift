@@ -172,7 +172,7 @@ public struct GGUFSpawnConfig: Sendable, Equatable {
         )
         let effectiveHeadroomGB = headroomGB ?? max(0, fitReport.workingSetGB - fitReport.weightsGB)
 
-        let thinHeadroomGB = 16.0
+        let thinHeadroomGB = RAMFitCalculator.thinHeadroomGB
         let autoUbatch = effectiveHeadroomGB >= thinHeadroomGB ? 2048 : 512
         let autoCacheRAMMiB: Int? = if effectiveHeadroomGB >= thinHeadroomGB {
             min(32768, max(8192, Int(effectiveHeadroomGB / 2.0) * 1024))
@@ -641,6 +641,72 @@ public actor GGUFSubprocessProvider: InferenceProvider {
             progressProcessed: progressProcessed,
             progressTotal: progressTotal
         )
+    }
+
+    /// Builds `chat_template_kwargs` without injecting `enable_thinking` on switchless templates.
+    public static func buildTemplateKwargs(
+        templateInfo: ModelTemplateInfo,
+        enableThinking: Bool,
+        thinkingDepth: String?
+    ) -> [String: Any] {
+        var templateKwargs: [String: Any] = [:]
+        if let switchVar = templateInfo.thinkingControls.switchVariable {
+            templateKwargs[switchVar] = enableThinking
+        }
+        if let depthVar = templateInfo.thinkingControls.depthVariable {
+            if let depthVal = thinkingDepth, !depthVal.isEmpty {
+                templateKwargs[depthVar] = depthVal
+            } else if !enableThinking, let offVal = templateInfo.thinkingControls.depthOffValues.first {
+                templateKwargs[depthVar] = offVal
+            }
+        }
+        return templateKwargs
+    }
+
+    /// Builds an OpenAI-compatible `llama-server` chat-completions body with explicit `KNOBS_OFF` defaults.
+    public static func buildChatCompletionBody(
+        messages: [[String: Any]],
+        effectiveSampling: SamplerSettings,
+        enableThinking: Bool,
+        templateKwargs: [String: Any],
+        reasoningControlEnabled: Bool = false,
+        responseFormat: ResponseFormat? = nil
+    ) -> [String: Any] {
+        // NOTE: Intentionally DO NOT forward `stop_sequences` in `body["stop"]`:
+        // `StreamingPipeline`'s `StopSequenceFilter` cuts visible reply only and never aborts `<think>`.
+        var body: [String: Any] = [
+            "messages": messages,
+            "stream": true,
+            "stream_options": ["include_usage": true],
+            "cache_prompt": true,
+            "return_progress": true,
+            "temperature": effectiveSampling.temperature ?? SamplerCascade.fallbackTemperature,
+            "top_p": effectiveSampling.topP ?? SamplerCascade.fallbackTopP,
+            "top_k": effectiveSampling.topK ?? 0,
+            "min_p": effectiveSampling.minP ?? 0.0,
+            "repeat_penalty": effectiveSampling.repetitionPenalty ?? 1.0,
+            "presence_penalty": effectiveSampling.presencePenalty ?? 0.0,
+            "max_tokens": effectiveSampling.maxTokens ?? SamplerCascade.defaultMaxTokens,
+            "chat_template_kwargs": templateKwargs,
+        ]
+        if let repCtx = effectiveSampling.repetitionContextSize {
+            body["repeat_last_n"] = repCtx
+        }
+        if reasoningControlEnabled {
+            body["reasoning_control"] = true
+        }
+        if let seed = effectiveSampling.seed {
+            body["seed"] = seed
+        }
+        if let thinkBudget = effectiveSampling.thinkingBudget {
+            body["reasoning_budget_tokens"] = enableThinking ? thinkBudget : 0
+        } else if !enableThinking {
+            body["reasoning_budget_tokens"] = 0
+        }
+        if let rf = responseFormat {
+            body["response_format"] = rf.toOpenAIObject()
+        }
+        return body
     }
 
     public static func buildOpenAIChatMessages(from request: MessagesRequest) -> [[String: Any]] {
@@ -1345,55 +1411,21 @@ public actor GGUFSubprocessProvider: InferenceProvider {
             urlReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
             let wireMessages = Self.buildOpenAIChatMessages(from: request)
-            var templateKwargs: [String: Any] = [
-                activeTemplate.thinkingControls.switchVariable ?? "enable_thinking": enableThinking
-            ]
-            if let depthVar = activeTemplate.thinkingControls.depthVariable,
-               let depthVal = effectiveSampling.thinkingDepth ?? request.thinkingDepth,
-               !depthVal.isEmpty {
-                templateKwargs[depthVar] = depthVal
-            }
-
+            let templateKwargs = Self.buildTemplateKwargs(
+                templateInfo: activeTemplate,
+                enableThinking: enableThinking,
+                thinkingDepth: effectiveSampling.thinkingDepth ?? request.thinkingDepth
+            )
             // NOTE: Intentionally DO NOT forward `stop_sequences` in `body["stop"]`:
             // `StreamingPipeline`'s `StopSequenceFilter` cuts visible reply only and never aborts `<think>`.
-            var body: [String: Any] = [
-                "messages": wireMessages,
-                "stream": true,
-                "stream_options": ["include_usage": true],
-                "cache_prompt": true,
-                "return_progress": true,
-                "temperature": effectiveSampling.temperature ?? SamplerCascade.fallbackTemperature,
-                "top_p": effectiveSampling.topP ?? SamplerCascade.fallbackTopP,
-                "min_p": effectiveSampling.minP ?? 0.0,
-                "max_tokens": effectiveSampling.maxTokens ?? SamplerCascade.defaultMaxTokens,
-                "chat_template_kwargs": templateKwargs,
-            ]
-            if let topK = effectiveSampling.topK {
-                body["top_k"] = topK
-            }
-            if let repCtx = effectiveSampling.repetitionContextSize {
-                body["repeat_last_n"] = repCtx
-            }
-            if reasoningControlEnabled {
-                body["reasoning_control"] = true
-            }
-            if let repPen = effectiveSampling.repetitionPenalty {
-                body["repeat_penalty"] = repPen
-            }
-            if let presPen = effectiveSampling.presencePenalty {
-                body["presence_penalty"] = presPen
-            }
-            if let seed = effectiveSampling.seed {
-                body["seed"] = seed
-            }
-            if let thinkBudget = effectiveSampling.thinkingBudget {
-                body["reasoning_budget_tokens"] = enableThinking ? thinkBudget : 0
-            } else if !enableThinking {
-                body["reasoning_budget_tokens"] = 0
-            }
-            if let rf = request.responseFormat {
-                body["response_format"] = rf.toOpenAIObject()
-            }
+            let body = Self.buildChatCompletionBody(
+                messages: wireMessages,
+                effectiveSampling: effectiveSampling,
+                enableThinking: enableThinking,
+                templateKwargs: templateKwargs,
+                reasoningControlEnabled: reasoningControlEnabled,
+                responseFormat: request.responseFormat
+            )
             urlReq.httpBody = try JSONSerialization.data(withJSONObject: body)
 
             let (bytes, resp) = try await URLSession.shared.bytes(for: urlReq)
@@ -1487,7 +1519,7 @@ public actor GGUFSubprocessProvider: InferenceProvider {
                         eventCont.yield(.splitContent(contentText))
                     }
                 } else if !contentText.isEmpty {
-                    if sawPreSplitReasoning {
+                    if sawPreSplitReasoning || cfg.reasoningFormatFlag != "none" {
                         eventCont.yield(.splitContent(contentText))
                     } else {
                         eventCont.yield(.rawToken(contentText))

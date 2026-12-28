@@ -6,6 +6,10 @@ import Testing
 @testable import HeylookEmbeddings
 @testable import HeylookEngines
 @testable import HeylookServer
+#if canImport(MLXLMCommon)
+import class MLXLMCommon.KVCacheSimple
+import class MLXLMCommon.MambaCache
+#endif
 
 @Suite("Multimodal Embeddings, Tokenizer, Model Specialization, GGUF Spawn & RAM Fit Suite")
 struct EmbeddingsAndSpecializationTests {
@@ -1365,4 +1369,98 @@ struct EmbeddingsAndSpecializationTests {
         #expect(inkDesc.reasoningFormat.value == "message_frame")
         #expect(inkDesc.supportsThinking.value == true)
     }
+
+    @Test("ComputeScheduler evicts idle unpinned GPU models, handles memory pressure, and GGUF B.7 helpers emit KNOBS_OFF + live RSS")
+    func testWaveBIdleReaperMemoryPressureAndGGUFHardening() async throws {
+        // 1. Idle unload reaper & memory-pressure eviction (respecting pins and active generation locks)
+        let sandbox = try TestTempSandbox(prefix: "heylook_wave_b")
+        defer { sandbox.cleanup() }
+        let scheduler = ComputeScheduler(maxLoadedGPUModels: 4)
+
+        let mA = EngineDescription(modelID: "idle-a", provider: .mlx, modelPath: sandbox.modelsDir.appendingPathComponent("a").path, isLoaded: true)
+        let mB = EngineDescription(modelID: "pinned-b", provider: .mlx, modelPath: sandbox.modelsDir.appendingPathComponent("b").path, isPinned: true, isLoaded: true)
+        let mC = EngineDescription(modelID: "busy-c", provider: .mlx, modelPath: sandbox.modelsDir.appendingPathComponent("c").path, isLoaded: true)
+        let mD = EngineDescription(modelID: "fresh-d", provider: .mlx, modelPath: sandbox.modelsDir.appendingPathComponent("d").path, isLoaded: true)
+        for m in [mA, mB, mC, mD] {
+            await scheduler.register(provider: TestStubInferenceProvider(description: m), description: m)
+        }
+        await scheduler.beginGeneration(for: "busy-c")
+        let oldDate = Date(timeIntervalSinceNow: -600)
+        await scheduler.markLastUsed(oldDate, for: "idle-a")
+        await scheduler.markLastUsed(oldDate, for: "pinned-b")
+        await scheduler.markLastUsed(oldDate, for: "busy-c")
+        await scheduler.markLastUsed(Date(), for: "fresh-d")
+
+        await scheduler.configureIdleUnload(seconds: 300, pollIntervalSeconds: 60)
+        let idleEvicted = await scheduler.evictIdleModels(now: Date())
+        #expect(idleEvicted == ["idle-a"])
+        #expect(await scheduler.modelDescription(for: "idle-a")?.isLoaded == false)
+        #expect(await scheduler.modelDescription(for: "pinned-b")?.isLoaded == true)
+        #expect(await scheduler.modelDescription(for: "busy-c")?.isLoaded == true)
+        #expect(await scheduler.modelDescription(for: "fresh-d")?.isLoaded == true)
+
+        // Memory pressure warning evicts oldest idle unpinned GPU model (fresh-d); critical clears caches safely
+        let warnEvicted = await scheduler.handleMemoryPressure(critical: false)
+        #expect(warnEvicted == ["fresh-d"])
+        await scheduler.endGeneration(for: "busy-c")
+        let critEvicted = await scheduler.handleMemoryPressure(critical: true)
+        #expect(critEvicted == ["busy-c"])
+        #expect(await scheduler.modelDescription(for: "pinned-b")?.isLoaded == true)
+        await scheduler.stopIdleReaper()
+
+        // 2. GGUF B.7: switchless chat_template_kwargs, explicit KNOBS_OFF defaults, and thinHeadroomGB == 24.0
+        #expect(RAMFitCalculator.thinHeadroomGB == 24.0)
+        let switchlessInfo = ModelTemplateInfo(
+            reasoningFormat: .tagPair(open: "<think>", close: "</think>", prefillsThinking: false),
+            thinkingControls: ThinkingControls(
+                supportsThinking: true,
+                canDisableThinking: true,
+                defaultEnabled: true,
+                switchVariable: nil,
+                depthVariable: "reasoning_effort",
+                depthValues: ["none", "low", "high"],
+                depthOffValues: ["none"]
+            ),
+            specialTokens: [],
+            strippableSpecialTokens: [],
+            templateSource: "chat_template.jinja"
+        )
+        let kwargsOff = GGUFSubprocessProvider.buildTemplateKwargs(
+            templateInfo: switchlessInfo,
+            enableThinking: false,
+            thinkingDepth: nil
+        )
+        #expect(kwargsOff["enable_thinking"] == nil)
+        #expect(kwargsOff["reasoning_effort"] as? String == "none")
+
+        let body = GGUFSubprocessProvider.buildChatCompletionBody(
+            messages: [["role": "user", "content": "hi"]],
+            effectiveSampling: SamplerSettings(),
+            enableThinking: false,
+            templateKwargs: kwargsOff
+        )
+        #expect(body["top_k"] as? Int == 0)
+        #expect(body["min_p"] as? Double == 0.0)
+        #expect(body["repeat_penalty"] as? Double == 1.0)
+        #expect(body["presence_penalty"] as? Double == 0.0)
+        #expect(body["reasoning_budget_tokens"] as? Int == 0)
+
+        // 3. Live Darwin proc_pidinfo RSS reporting
+        #if os(macOS)
+        #expect(SubprocessLifecycleRegistry.residentMemoryMB(forPID: getpid()) > 0)
+        #endif
+    }
+
+    #if canImport(MLXLMCommon)
+    @Test("MLXSwiftProvider.sequenceCacheOffset ignores MambaCache zero offsets on hybrid models")
+    func testSequenceCacheOffsetIgnoresMambaCache() {
+        let mamba = MambaCache()
+        let kv = KVCacheSimple()
+        kv.offset = 42
+        let kv2 = KVCacheSimple()
+        kv2.offset = 38
+        #expect(MLXSwiftProvider.sequenceCacheOffset([mamba, kv, kv2]) == 38)
+        #expect(MLXSwiftProvider.sequenceCacheOffset([mamba]) == 0)
+    }
+    #endif
 }

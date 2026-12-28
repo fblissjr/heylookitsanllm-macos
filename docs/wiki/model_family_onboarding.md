@@ -37,7 +37,7 @@ Defined in `Sources/HeylookEmbeddings/Engine/EmbeddingModelFacts.swift` and `Nat
 1. **Zero-Heuristic Render Probes (`ModelTemplateInfo`)**: `detectThinkingControls` probes `HeylookJinjaRenderer` with AST variable inspection + `garbageDepthSentinel = "zq-not-a-level"` to derive `unknown` depth handling (`ignored` / `verbatim` / `fallback` / `raises`), `changes_prefix`, `off`, `aliases`, and `budgetEnforced`.
 2. **4-Protocol Streaming (`ReasoningParser`)**: Supports `.tagPair` (`<think>...</think>`, `<|thought|>...<|/thought|>`, `<thought>...</thought>`), `.gemmaChannel` (`<|channel>thought\n...<channel|>`), `.harmonyChannel`, and `.recipientChannel` out of the box.
 3. **Override Non-Invasiveness (`chat_template.heylook.jinja`)**: Never modify upstream vendor `tokenizer_config.json` or `chat_template.jinja` files when tuning templates. Place edits in `chat_template.heylook.jinja` (or use the Models config sheet / `PUT /v1/admin/models/*id/chat-template`). Inspect active ladder resolution, prefix stability (`checkPrefixStability`), and refused conversation shapes via the UI or API.
-4. **Upstream Retirement Checklist**: When upgrading `mlx-swift-lm` or `llama.cpp`, verify whether runtime shims (`PreRenderedVLMTokenizerProxy`, `LeviathanMTPTokenIterator`, GGUF `--ctx-checkpoints` / `--cache-reuse` exclusions) can be simplified or retired against live upstream behavior.
+4. **Upstream Retirement Checklist**: When upgrading `mlx-swift-lm` or `llama.cpp`, verify whether runtime shims (`PreRenderedVLMTokenizerProxy`, GGUF `--ctx-checkpoints` / `--cache-reuse` exclusions) can be simplified or retired against live upstream behavior.
 
 ---
 

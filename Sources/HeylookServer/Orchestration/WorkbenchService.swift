@@ -49,6 +49,13 @@ public actor WorkbenchService: WorkbenchBackend {
         self.startedAtUnixMs = SQLiteStore.nowMillis()
         self.cachedOperationalSettings = Self.readStoredOperationalSettings().effective
         ObservabilityDiskLog.shared.apply(settings: self.cachedOperationalSettings)
+        let configuredIdle = HeylookConfig.loadDefault().idleUnloadSeconds
+        Task {
+            await scheduler.startMemoryPressureMonitor()
+            if let configuredIdle, configuredIdle > 0 {
+                await scheduler.configureIdleUnload(seconds: TimeInterval(configuredIdle))
+            }
+        }
     }
 
     public func setEmbeddingEngine(_ engine: any EmbeddingEngine) {

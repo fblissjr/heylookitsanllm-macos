@@ -101,6 +101,7 @@ public enum HardwareMemoryMonitor {
         public let ramUsedGB: Double
         public let ramAvailableGB: Double
         public let cpuPercent: Double
+        public let subprocessResidentMB: Int
 
         public init(
             totalPhysicalRAMGB: Double,
@@ -110,7 +111,8 @@ public enum HardwareMemoryMonitor {
             deviceName: String,
             ramUsedGB: Double = 0,
             ramAvailableGB: Double = 0,
-            cpuPercent: Double = 0
+            cpuPercent: Double = 0,
+            subprocessResidentMB: Int = 0
         ) {
             self.totalPhysicalRAMGB = totalPhysicalRAMGB
             self.metalRecommendedMaxWorkingSetGB = metalRecommendedMaxWorkingSetGB
@@ -120,6 +122,7 @@ public enum HardwareMemoryMonitor {
             self.ramUsedGB = ramUsedGB
             self.ramAvailableGB = ramAvailableGB
             self.cpuPercent = cpuPercent
+            self.subprocessResidentMB = subprocessResidentMB
         }
     }
 
@@ -175,6 +178,12 @@ public enum HardwareMemoryMonitor {
             cpuPct = 0.0
         }
 
+        #if os(macOS)
+        let subRSS = SubprocessLifecycleRegistry.shared.totalSubprocessResidentMB()
+        #else
+        let subRSS = 0
+        #endif
+
         return MemorySnapshot(
             totalPhysicalRAMGB: (physGB * 10).rounded() / 10,
             metalRecommendedMaxWorkingSetGB: (recommendedGB * 10).rounded() / 10,
@@ -183,7 +192,8 @@ public enum HardwareMemoryMonitor {
             deviceName: devName,
             ramUsedGB: ramUsedGB,
             ramAvailableGB: ramAvailableGB,
-            cpuPercent: cpuPct
+            cpuPercent: cpuPct,
+            subprocessResidentMB: subRSS
         )
     }
 }
@@ -251,6 +261,10 @@ public actor ComputeScheduler {
     private var lruOrderGPU: [String] = []
     private var loadedANE: Set<String> = []
     private var activeGenerationCounts: [String: Int] = [:]
+    private var lastUsedAt: [String: Date] = [:]
+    private var defaultIdleUnloadSeconds: TimeInterval?
+    private var idleReaperTask: Task<Void, Never>?
+    private var memoryPressureSource: DispatchSourceMemoryPressure?
     private var loadSnapshots: [String: [String: JSONValue]] = [:]
     private var loadedProviders: [String: EngineProviderKind] = [:]
     private var maxLoadedGPUModels: Int
@@ -353,15 +367,116 @@ public actor ComputeScheduler {
 
     public func beginGeneration(for modelID: String) {
         activeGenerationCounts[modelID, default: 0] += 1
+        lastUsedAt[modelID] = Date()
     }
 
     public func endGeneration(for modelID: String) {
+        lastUsedAt[modelID] = Date()
         let next = activeGenerationCounts[modelID, default: 0] - 1
         if next <= 0 {
             activeGenerationCounts.removeValue(forKey: modelID)
         } else {
             activeGenerationCounts[modelID] = next
         }
+    }
+
+    public func markLastUsed(_ date: Date, for modelID: String) {
+        lastUsedAt[modelID] = date
+    }
+
+    public func configureIdleUnload(seconds: TimeInterval?, pollIntervalSeconds: TimeInterval = 30.0) {
+        if let seconds, seconds > 0 {
+            defaultIdleUnloadSeconds = seconds
+            startIdleReaper(pollIntervalSeconds: max(0.05, pollIntervalSeconds))
+        } else {
+            defaultIdleUnloadSeconds = nil
+            stopIdleReaper()
+        }
+    }
+
+    public func startIdleReaper(pollIntervalSeconds: TimeInterval = 30.0) {
+        idleReaperTask?.cancel()
+        let sleepNs = UInt64(max(0.05, pollIntervalSeconds) * 1_000_000_000)
+        idleReaperTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: sleepNs)
+                if Task.isCancelled { break }
+                _ = await self?.evictIdleModels()
+            }
+        }
+    }
+
+    public func stopIdleReaper() {
+        idleReaperTask?.cancel()
+        idleReaperTask = nil
+    }
+
+    public func evictIdleModels(now: Date = Date()) async -> [String] {
+        var evicted: [String] = []
+        for id in Array(lruOrderGPU) {
+            guard descriptions[id]?.isPinned != true,
+                  activeGenerationCounts[id, default: 0] == 0 else {
+                continue
+            }
+            let perModelOverride: TimeInterval? = {
+                guard let path = descriptions[id]?.modelPath else { return nil }
+                let dirURL = HeylookConfig.resolveModelDirectoryURL(from: path)
+                guard let raw = HeylookConfig.loadSidecar(in: dirURL)?.unloadAfterIdleSeconds else { return nil }
+                return TimeInterval(raw)
+            }()
+            let effectiveTimeout: TimeInterval?
+            if let perModelOverride {
+                effectiveTimeout = perModelOverride > 0 ? perModelOverride : nil
+            } else {
+                effectiveTimeout = defaultIdleUnloadSeconds
+            }
+            guard let timeout = effectiveTimeout, timeout > 0 else { continue }
+            let last = lastUsedAt[id] ?? .distantPast
+            if now.timeIntervalSince(last) >= timeout {
+                await unloadModel(id)
+                evicted.append(id)
+            }
+        }
+        return evicted
+    }
+
+    public func startMemoryPressureMonitor() {
+        guard memoryPressureSource == nil else { return }
+        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .global(qos: .utility))
+        source.setEventHandler { [weak self, weak source] in
+            guard let source else { return }
+            let critical = source.data.contains(.critical)
+            Task { [weak self] in
+                _ = await self?.handleMemoryPressure(critical: critical)
+            }
+        }
+        source.resume()
+        memoryPressureSource = source
+    }
+
+    public func stopMemoryPressureMonitor() {
+        memoryPressureSource?.cancel()
+        memoryPressureSource = nil
+    }
+
+    public func handleMemoryPressure(critical: Bool) async -> [String] {
+        let evictableIDs = lruOrderGPU.filter { id in
+            descriptions[id]?.isPinned != true && activeGenerationCounts[id, default: 0] == 0
+        }
+        guard !evictableIDs.isEmpty else {
+            if critical {
+                _ = await clearAllCaches()
+            }
+            return []
+        }
+        let targets = critical ? evictableIDs : [evictableIDs[0]]
+        for id in targets {
+            await unloadModel(id)
+        }
+        if critical {
+            _ = await clearAllCaches()
+        }
+        return targets
     }
 
     public func setPinned(_ pinned: Bool, for modelID: String) {
@@ -554,12 +669,15 @@ public actor ComputeScheduler {
         descriptions[modelID] = desc
         lruOrderGPU.removeAll { $0 == modelID }
         loadedANE.remove(modelID)
+        lastUsedAt.removeValue(forKey: modelID)
         loadSnapshots.removeValue(forKey: modelID)
         loadedProviders.removeValue(forKey: modelID)
         await providers[modelID]?.unload()
     }
 
     public func unloadAllModels() async {
+        stopIdleReaper()
+        stopMemoryPressureMonitor()
         let allIDs = Array(descriptions.keys)
         for id in allIDs {
             if var desc = descriptions[id] {
@@ -570,6 +688,7 @@ public actor ComputeScheduler {
         lruOrderGPU.removeAll()
         loadedANE.removeAll()
         activeGenerationCounts.removeAll()
+        lastUsedAt.removeAll()
         loadSnapshots.removeAll()
         loadedProviders.removeAll()
         for (_, provider) in providers {
@@ -843,6 +962,7 @@ public actor ComputeScheduler {
         }
         lruOrderGPU.removeAll { $0 == desc.modelID }
         lruOrderGPU.append(desc.modelID)
+        lastUsedAt[desc.modelID] = Date()
 
         var evictedIDs: [String] = []
         while lruOrderGPU.count > maxLoadedGPUModels {

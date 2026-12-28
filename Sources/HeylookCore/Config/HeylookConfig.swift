@@ -22,6 +22,7 @@ public struct ModelSidecarConfig: Codable, Sendable, Equatable {
     public var draftBlockSize: Int?
     public var kvBits: Int?
     public var prefillStepSize: Int?
+    public var unloadAfterIdleSeconds: Int?
     public var chatTemplate: String?
     public var chatTemplatePath: String?
     public var useSidecarChatTemplate: Bool?
@@ -51,6 +52,7 @@ public struct ModelSidecarConfig: Codable, Sendable, Equatable {
         draftBlockSize: Int? = nil,
         kvBits: Int? = nil,
         prefillStepSize: Int? = nil,
+        unloadAfterIdleSeconds: Int? = nil,
         chatTemplate: String? = nil,
         chatTemplatePath: String? = nil,
         useSidecarChatTemplate: Bool? = nil,
@@ -77,6 +79,7 @@ public struct ModelSidecarConfig: Codable, Sendable, Equatable {
         self.draftBlockSize = draftBlockSize
         self.kvBits = kvBits
         self.prefillStepSize = prefillStepSize
+        self.unloadAfterIdleSeconds = unloadAfterIdleSeconds
         self.chatTemplate = chatTemplate
         self.chatTemplatePath = chatTemplatePath
         self.useSidecarChatTemplate = useSidecarChatTemplate
@@ -105,6 +108,7 @@ public struct ModelSidecarConfig: Codable, Sendable, Equatable {
             && lhs.draftBlockSize == rhs.draftBlockSize
             && lhs.kvBits == rhs.kvBits
             && lhs.prefillStepSize == rhs.prefillStepSize
+            && lhs.unloadAfterIdleSeconds == rhs.unloadAfterIdleSeconds
             && lhs.chatTemplate == rhs.chatTemplate
             && lhs.chatTemplatePath == rhs.chatTemplatePath
             && lhs.useSidecarChatTemplate == rhs.useSidecarChatTemplate
@@ -183,6 +187,7 @@ public struct ModelSidecarConfig: Codable, Sendable, Equatable {
         config.draftBlockSize = kv["draft_block_size"]?.intValue
         config.kvBits = kv["kv_bits"]?.intValue
         config.prefillStepSize = kv["prefill_step_size"]?.intValue
+        config.unloadAfterIdleSeconds = kv["unload_after_idle_seconds"]?.intValue
         config.chatTemplate = kv["chat_template"]?.stringValue
         config.chatTemplatePath = kv["chat_template_path"]?.stringValue
         config.useSidecarChatTemplate = kv["use_sidecar_chat_template"]?.boolValue
@@ -254,6 +259,7 @@ public struct ModelSidecarConfig: Codable, Sendable, Equatable {
         if let draftBlockSize { out["draft_block_size"] = .int(draftBlockSize) }
         if let kvBits { out["kv_bits"] = .int(kvBits) }
         if let prefillStepSize { out["prefill_step_size"] = .int(prefillStepSize) }
+        if let unloadAfterIdleSeconds { out["unload_after_idle_seconds"] = .int(unloadAfterIdleSeconds) }
         if let chatTemplate { out["chat_template"] = .string(chatTemplate) }
         if let chatTemplatePath { out["chat_template_path"] = .string(chatTemplatePath) }
         if let useSidecarChatTemplate { out["use_sidecar_chat_template"] = .bool(useSidecarChatTemplate) }
@@ -358,6 +364,7 @@ public struct HeylookConfig: Codable, Sendable, Equatable {
     public var defaultModel: String?
     public var maxLoadedModels: Int
     public var maxQueueDepth: Int
+    public var idleUnloadSeconds: Int?
     public var scanFolders: [String]
     public var allowedHosts: [String]
     public var serverHost: String
@@ -369,6 +376,7 @@ public struct HeylookConfig: Codable, Sendable, Equatable {
         defaultModel: String? = nil,
         maxLoadedModels: Int = 3,
         maxQueueDepth: Int = 2,
+        idleUnloadSeconds: Int? = nil,
         scanFolders: [String] = [],
         allowedHosts: [String] = [],
         serverHost: String = "127.0.0.1",
@@ -379,6 +387,7 @@ public struct HeylookConfig: Codable, Sendable, Equatable {
         self.defaultModel = defaultModel
         self.maxLoadedModels = max(1, maxLoadedModels)
         self.maxQueueDepth = max(1, maxQueueDepth)
+        self.idleUnloadSeconds = idleUnloadSeconds
         self.scanFolders = scanFolders
         self.allowedHosts = allowedHosts
         self.serverHost = serverHost
@@ -561,6 +570,7 @@ public struct HeylookConfig: Codable, Sendable, Equatable {
             defaultModel: root["default_model"]?.stringValue ?? settingsSec["default_model"]?.stringValue,
             maxLoadedModels: settingsSec["max_loaded_models"]?.intValue ?? root["max_loaded_models"]?.intValue ?? 3,
             maxQueueDepth: settingsSec["max_queue_depth"]?.intValue ?? root["max_queue_depth"]?.intValue ?? 2,
+            idleUnloadSeconds: settingsSec["idle_unload_seconds"]?.intValue ?? root["idle_unload_seconds"]?.intValue,
             scanFolders: folders,
             allowedHosts: settingsSec["allowed_hosts"]?.stringArrayValue ?? root["allowed_hosts"]?.stringArrayValue ?? [],
             serverHost: settingsSec["host"]?.stringValue ?? root["host"]?.stringValue ?? serverSec["host"]?.stringValue ?? "127.0.0.1",
@@ -757,6 +767,7 @@ public struct HeylookConfig: Codable, Sendable, Equatable {
         if let defaultModel { lines.append("default_model = \(TOMLCodec.formatValue(.string(defaultModel)))") }
         lines.append("max_loaded_models = \(maxLoadedModels)")
         lines.append("max_queue_depth = \(maxQueueDepth)")
+        if let idleUnloadSeconds { lines.append("idle_unload_seconds = \(idleUnloadSeconds)") }
         lines.append("host = \(TOMLCodec.formatValue(.string(serverHost)))")
         lines.append("port = \(serverPort)")
         if let adminToken, !adminToken.isEmpty {

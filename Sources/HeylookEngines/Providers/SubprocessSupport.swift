@@ -160,6 +160,30 @@ public final class SubprocessLifecycleRegistry: @unchecked Sendable {
         return processes.values.filter(\.isRunning).count
     }
 
+    /// Reads live resident memory (RSS) in MiB for any PID via Darwin `proc_pidinfo(PROC_PIDTASKINFO)`.
+    public static func residentMemoryMB(forPID pid: Int32) -> Int {
+        guard pid > 0 else { return 0 }
+        var info = proc_taskinfo()
+        let size = Int32(MemoryLayout<proc_taskinfo>.size)
+        let res = withUnsafeMutablePointer(to: &info) { ptr in
+            proc_pidinfo(pid, PROC_PIDTASKINFO, 0, ptr, size)
+        }
+        guard res == size else { return 0 }
+        return Int(info.pti_resident_size / (1024 * 1024))
+    }
+
+    public func residentMemoryMB(for modelID: String) -> Int {
+        guard let pid = processIdentifier(for: modelID) else { return 0 }
+        return Self.residentMemoryMB(forPID: pid)
+    }
+
+    public func totalSubprocessResidentMB() -> Int {
+        lock.lock()
+        let pids = processes.values.filter(\.isRunning).map(\.processIdentifier)
+        lock.unlock()
+        return pids.reduce(0) { $0 + Self.residentMemoryMB(forPID: $1) }
+    }
+
     private static func terminateProcess(_ proc: Process) {
         guard proc.isRunning else { return }
         let pid = proc.processIdentifier

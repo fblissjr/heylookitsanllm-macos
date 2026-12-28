@@ -673,5 +673,61 @@ struct SamplerAndTemplateTests {
             )
         }
     }
+
+    @Test("ModelTemplateInfo detects canonical off value on depth-only effort_map template and renders level 0")
+    func testDepthOnlyEffortMapOffDetection() throws {
+        let template = """
+        {%- set effort_map = {"none": 0.0, "minimal": 0.1, "low": 0.2, "medium": 0.7, "high": 0.9, "max": 0.99} -%}
+        {%- macro emit_thinking_effort() -%}
+        {%- set eff = reasoning_effort if reasoning_effort is defined and reasoning_effort is not none else 0.9 -%}
+        {%- if eff is string -%}
+        {%- set num = effort_map[eff | trim] -%}
+        {%- else -%}
+        {%- set num = eff | float -%}
+        {%- endif -%}
+        {{- "<|message_system|><|content_text|>Thinking effort level: " -}}
+        {%- if num == 0.0 -%}0{%- else -%}{{ num }}{%- endif -%}
+        {{- "<|end_message|>" -}}
+        {%- endmacro -%}
+        {%- set state = namespace(effort_emitted=false) -%}
+        {%- for message in messages -%}
+        {%- if not state.effort_emitted and message.role != "system" -%}
+        {{- emit_thinking_effort() -}}
+        {%- set state.effort_emitted = true -%}
+        {%- endif -%}
+        {{- "<|message_" ~ message.role ~ "|><|content_text|>" ~ message.content ~ "<|end_message|>" -}}
+        {%- endfor -%}
+        {%- if add_generation_prompt -%}{{- "<|message_model|>" -}}{%- endif -%}
+        """
+        let sandbox = try TestTempSandbox(prefix: "heylook_effort_off")
+        defer { sandbox.cleanup() }
+        try template.write(
+            to: sandbox.modelsDir.appendingPathComponent("chat_template.jinja"),
+            atomically: true,
+            encoding: .utf8
+        )
+        try #"{"model_type":"inkling2_loop"}"#.write(
+            to: sandbox.modelsDir.appendingPathComponent("config.json"),
+            atomically: true,
+            encoding: .utf8
+        )
+        let info = ModelTemplateInfo.inspect(modelDirectory: sandbox.modelsDir, modelID: "Inkling-Effort-Test")
+        #expect(info.thinkingControls.switchVariable == nil)
+        #expect(info.thinkingControls.depthVariable == "reasoning_effort")
+        #expect(info.thinkingControls.depthOffValues == ["none"])
+        #expect(info.thinkingControls.canDisableThinking == true)
+
+        let renderedOff = try HeylookConfig.renderPromptDetailed(
+            in: sandbox.modelsDir,
+            system: nil,
+            turns: [.init(role: "user", content: "What is 6 * 7?")],
+            thinkingEnabled: false,
+            thinkingDepth: nil,
+            continuation: false,
+            modelSupportsVision: false,
+            modelSupportsAudio: false
+        )
+        #expect(renderedOff.prompt.contains("Thinking effort level: 0"))
+    }
     #endif
 }

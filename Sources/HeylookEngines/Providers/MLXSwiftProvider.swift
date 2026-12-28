@@ -663,6 +663,20 @@ public actor MLXSwiftProvider: InferenceProvider {
         return text[offset...]
     }
 
+    /// Computes the sequence offset across mixed KV and recurrent caches.
+    /// `MambaCache` (and other `ArraysCache` subclasses) do not track sequence position in `.offset`
+    /// (it stays `0`), so taking `.min()` across all layers would zero out hybrid APC snapshots.
+    internal static func sequenceCacheOffset(_ caches: [any KVCache]) -> Int {
+        let kvOffsets = caches.compactMap { cache -> Int? in
+            if cache is ArraysCache { return nil }
+            return cache.offset
+        }
+        if let minKV = kvOffsets.min() {
+            return minKV
+        }
+        return caches.map(\.offset).max() ?? 0
+    }
+
     private func updateObservedKVState(cachedTokens: Int, sliceTruncated: Bool, isHybrid: Bool) {
         kvSession.cachedTokenCount = cachedTokens
         if sliceTruncated {
@@ -1293,7 +1307,7 @@ public actor MLXSwiftProvider: InferenceProvider {
                 }
 
                 let persistentState = iterator.state
-                let preLoopOffset = activeCaches.map(\.offset).min() ?? 0
+                let preLoopOffset = Self.sequenceCacheOffset(activeCaches)
                 let processedPromptTokens = max(1, totalPromptTokens - reusedTokens)
                 let prefillDuration = max(1e-4, Date.timeIntervalSinceReferenceDate - prefillStart)
                 let prefillTPS = Double(processedPromptTokens) / prefillDuration
@@ -1401,7 +1415,7 @@ public actor MLXSwiftProvider: InferenceProvider {
 
                 // Record exact post-generation token sequence reconciled with actual cache offsets (zero re-encode or stop-token drift)
                 let fullSequenceIDs = promptTokenIDs + emittedTokenIDs
-                var finalOffset = activeCaches.map(\.offset).min() ?? 0
+                var finalOffset = Self.sequenceCacheOffset(activeCaches)
                 if finalOffset > fullSequenceIDs.count {
                     let excess = finalOffset - fullSequenceIDs.count
                     if activeCaches.allSatisfy(\.isTrimmable),

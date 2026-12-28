@@ -783,6 +783,15 @@ public struct ModelTemplateInfo: Sendable, Equatable {
                 ctx[variable] = .string(spelling)
                 return renderProbe(compiled, extra: ctx) == switchedOff
             }
+        } else if switchOn.isEmpty {
+            let canonicalOffSpellings: Set<String> = ["none", "off", "disabled", "0"]
+            offValues = values.filter { spelling in
+                guard canonicalOffSpellings.contains(spelling.lowercased()),
+                      let renderedOff = renderProbe(compiled, extra: [variable: .string(spelling)]) else {
+                    return false
+                }
+                return renderedOff != base
+            }
         }
 
         return DetectedDepthSpec(
