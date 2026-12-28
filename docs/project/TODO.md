@@ -48,7 +48,7 @@ Master parity completion log against `heylookitsanllm` `v2.0.590` (`856d7b93`), 
 ### Wave E — Native Metal Verification & Live Smoke Gate *(Merge & Verify)*
 - [ ] **E.1 Clean Tree & Path Privacy**: `find-external-paths.sh -d .` exits `0`; verify subtraction targets removed cleanly.
 - [ ] **E.2 Dual Build**: `./scripts/build_native.sh build` (portable CLI + `default.metallib`) and `iOS 27.2` Simulator build green.
-- [ ] **E.3 Full Swift Testing (`#if canImport(MLX)` Active)**: `./scripts/build_native.sh test` passes all unit & contract suites (`47` MLX / `41` offline passing today).
+- [ ] **E.3 Full Swift Testing (`#if canImport(MLX)` Active)**: `./scripts/build_native.sh test` passes all unit & contract suites (`48` MLX / `42` offline passing today).
 - [ ] **E.4 Live Hardware Matrix**: Verify live MLX dense/thinking/JSON-schema/APC, VLM `/image-plan` + Fit, `Qwen3.5` MTP & `Gemma 4` past `sliding_window`, GGUF vision/witness/RSS/`KNOBS_OFF`, and batched multimodal/GGUF embeddings (crossing real threshold knees, not just short prompts).
 - [ ] **E.5 Live Web v4 Check**: Serve `heylookitsanllm` **Web v4 (`frontend/`)** via `HEYLOOK_FRONTEND_DIR` and verify all 6 pages cleanly.
 

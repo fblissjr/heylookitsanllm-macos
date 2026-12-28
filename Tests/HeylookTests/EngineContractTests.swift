@@ -604,4 +604,23 @@ struct EngineContractTests {
         #expect(s2 == 0)
         #expect(s3 > 16_000)
     }
+
+    @Test("HeylookConfig.discoverDrafter resolves relative draft_model_path against model directory and preserves absolute paths")
+    func testDiscoverDrafterResolvesRelativeDraftModelPath() throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("heylook-drafter-path-\(UUID().uuidString)", isDirectory: true)
+        let modelDir = base.appendingPathComponent("main-model", isDirectory: true)
+        let siblingDir = base.appendingPathComponent("sibling-assistant", isDirectory: true)
+        try FileManager.default.createDirectory(at: modelDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: siblingDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let relativeSidecar = ModelSidecarConfig.parseTOML("draft_model_path = \"../sibling-assistant\"\n")
+        let relResult = HeylookConfig.discoverDrafter(in: modelDir, provider: .mlx, sidecar: relativeSidecar)
+        #expect(relResult.draftModelPath == siblingDir.standardizedFileURL.path)
+
+        let absoluteSidecar = ModelSidecarConfig.parseTOML("draft_model_path = \"\(siblingDir.path)\"\n")
+        let absResult = HeylookConfig.discoverDrafter(in: modelDir, provider: .mlx, sidecar: absoluteSidecar)
+        #expect(absResult.draftModelPath == siblingDir.standardizedFileURL.path)
+    }
 }

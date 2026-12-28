@@ -848,7 +848,14 @@ public struct HeylookConfig: Codable, Sendable, Equatable {
             return (nil, nil)
         }
         if let explicitDraft = sidecar?.draftModel, !explicitDraft.isEmpty {
-            return (explicitDraft, sidecar?.specType)
+            let expanded = (explicitDraft as NSString).expandingTildeInPath
+            let resolved: String
+            if expanded.hasPrefix("/") {
+                resolved = URL(fileURLWithPath: expanded).standardizedFileURL.path
+            } else {
+                resolved = candidateDir.appendingPathComponent(expanded).standardizedFileURL.path
+            }
+            return (resolved, sidecar?.specType)
         }
         if let explicitSpec = sidecar?.specType, !explicitSpec.isEmpty {
             return (nil, explicitSpec)
