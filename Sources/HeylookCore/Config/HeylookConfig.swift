@@ -19,6 +19,8 @@ public struct ModelSidecarConfig: Codable, Sendable, Equatable {
     public var imageMaxTokens: Int?
     public var draftModel: String?
     public var specType: String?
+    public var draftBlockSize: Int?
+    public var kvBits: Int?
     public var chatTemplate: String?
     public var chatTemplatePath: String?
     public var useSidecarChatTemplate: Bool?
@@ -45,6 +47,8 @@ public struct ModelSidecarConfig: Codable, Sendable, Equatable {
         imageMaxTokens: Int? = nil,
         draftModel: String? = nil,
         specType: String? = nil,
+        draftBlockSize: Int? = nil,
+        kvBits: Int? = nil,
         chatTemplate: String? = nil,
         chatTemplatePath: String? = nil,
         useSidecarChatTemplate: Bool? = nil,
@@ -68,6 +72,8 @@ public struct ModelSidecarConfig: Codable, Sendable, Equatable {
         self.imageMaxTokens = imageMaxTokens
         self.draftModel = draftModel
         self.specType = specType
+        self.draftBlockSize = draftBlockSize
+        self.kvBits = kvBits
         self.chatTemplate = chatTemplate
         self.chatTemplatePath = chatTemplatePath
         self.useSidecarChatTemplate = useSidecarChatTemplate
@@ -93,6 +99,8 @@ public struct ModelSidecarConfig: Codable, Sendable, Equatable {
             && lhs.imageMaxTokens == rhs.imageMaxTokens
             && lhs.draftModel == rhs.draftModel
             && lhs.specType == rhs.specType
+            && lhs.draftBlockSize == rhs.draftBlockSize
+            && lhs.kvBits == rhs.kvBits
             && lhs.chatTemplate == rhs.chatTemplate
             && lhs.chatTemplatePath == rhs.chatTemplatePath
             && lhs.useSidecarChatTemplate == rhs.useSidecarChatTemplate
@@ -168,6 +176,8 @@ public struct ModelSidecarConfig: Codable, Sendable, Equatable {
         config.imageMaxTokens = kv["image_max_tokens"]?.intValue
         config.draftModel = kv["draft_model"]?.stringValue ?? kv["draft_model_path"]?.stringValue
         config.specType = kv["spec_type"]?.stringValue
+        config.draftBlockSize = kv["draft_block_size"]?.intValue
+        config.kvBits = kv["kv_bits"]?.intValue
         config.chatTemplate = kv["chat_template"]?.stringValue
         config.chatTemplatePath = kv["chat_template_path"]?.stringValue
         config.useSidecarChatTemplate = kv["use_sidecar_chat_template"]?.boolValue
@@ -245,6 +255,8 @@ public struct ModelSidecarConfig: Codable, Sendable, Equatable {
         if let imageMaxTokens { out["image_max_tokens"] = .int(imageMaxTokens) }
         if let draftModel { out["draft_model_path"] = .string(draftModel) }
         if let specType { out["spec_type"] = .string(specType) }
+        if let draftBlockSize { out["draft_block_size"] = .int(draftBlockSize) }
+        if let kvBits { out["kv_bits"] = .int(kvBits) }
         if let chatTemplate { out["chat_template"] = .string(chatTemplate) }
         if let chatTemplatePath { out["chat_template_path"] = .string(chatTemplatePath) }
         if let useSidecarChatTemplate { out["use_sidecar_chat_template"] = .bool(useSidecarChatTemplate) }
@@ -287,6 +299,8 @@ public struct ModelSidecarConfig: Codable, Sendable, Equatable {
         if let imageMaxTokens { appendKV("image_max_tokens", .int(imageMaxTokens)) }
         if let draftModel { appendKV("draft_model", .string(draftModel)) }
         if let specType { appendKV("spec_type", .string(specType)) }
+        if let draftBlockSize { appendKV("draft_block_size", .int(draftBlockSize)) }
+        if let kvBits { appendKV("kv_bits", .int(kvBits)) }
         if let chatTemplate { appendKV("chat_template", .string(chatTemplate)) }
         if let chatTemplatePath { appendKV("chat_template_path", .string(chatTemplatePath)) }
         if let useSidecarChatTemplate { appendKV("use_sidecar_chat_template", .bool(useSidecarChatTemplate)) }
@@ -479,14 +493,24 @@ public struct HeylookConfig: Codable, Sendable, Equatable {
         candidates.append(home.appendingPathComponent(".heylook/heylook.toml"))
 
         var config = HeylookConfig()
+        var loadedFromFile = false
         for url in candidates {
             if let text = try? String(contentsOf: url, encoding: .utf8) {
                 config = parseTOML(text)
+                loadedFromFile = true
                 break
             }
         }
         if let modelsDir = env["HEYLOOK_MODELS_DIR"], !modelsDir.isEmpty, !config.scanFolders.contains(modelsDir) {
             config.scanFolders.append(modelsDir)
+        }
+        if !loadedFromFile && config.scanFolders.isEmpty && config.explicitModels.isEmpty {
+            let defaultStorage = home
+                .appendingPathComponent("Storage", isDirectory: true)
+                .appendingPathComponent("llms", isDirectory: true)
+            if fm.fileExists(atPath: defaultStorage.path) {
+                config.scanFolders = [defaultStorage.path]
+            }
         }
         return config
     }
@@ -859,6 +883,10 @@ public struct HeylookConfig: Codable, Sendable, Equatable {
                 }
             }
         } else if provider == .mlx {
+            // Check for built-in Mistral `model-mtp.safetensors` or MLX index-declared MTP weights
+            if fm.fileExists(atPath: candidateDir.appendingPathComponent("model-mtp.safetensors").path) {
+                return (candidateDir.standardizedFileURL.path, "draft-mtp")
+            }
             let indexURL = candidateDir.appendingPathComponent("model.safetensors.index.json")
             if let data = try? Data(contentsOf: indexURL),
                let text = String(data: data, encoding: .utf8),
@@ -1847,9 +1875,39 @@ public struct HeylookConfig: Codable, Sendable, Equatable {
         return (hasMetadata && hasCoreAIBundle) || (hasWhisperEnc && hasWhisperDec)
     }
 
+    /// True when `config.json` identifies a standalone ASR checkpoint (NeMo/Parakeet/Cohere ASR/Whisper)
+    /// that must not be advertised as an `[mlx]` chat model.
+    private static func isStandaloneASRCheckpoint(configJSON: [String: Any]?) -> Bool {
+        guard let configJSON else { return false }
+        let modelTypeLower = (configJSON["model_type"] as? String)?.lowercased() ?? ""
+        if modelTypeLower.contains("asr") || modelTypeLower.contains("whisper") || modelTypeLower.contains("parakeet") {
+            return true
+        }
+        if let target = (configJSON["target"] as? String)?.lowercased(),
+           target.contains("nemo.collections.asr") {
+            return true
+        }
+        if configJSON["rnnt_reduction"] != nil {
+            return true
+        }
+        if let defaults = configJSON["model_defaults"] as? [String: Any],
+           defaults["tdt_durations"] != nil {
+            return true
+        }
+        if let archs = configJSON["architectures"] as? [String],
+           archs.contains(where: {
+               $0.localizedCaseInsensitiveContains("Asr")
+                   || $0.localizedCaseInsensitiveContains("ForCTC")
+                   || $0.localizedCaseInsensitiveContains("ForSpeechSeq2Seq")
+           }) {
+            return true
+        }
+        return false
+    }
+
     /// Scans `scanFolders` for `.safetensors` (MLX), `.aimodel` / `.mlmodelc` (CoreAI / ANE),
-    /// and `.gguf` (llama-server) model directories, merging any `model.heylook.toml` sidecar
-    /// as well as explicit `[[models]]` entries from `heylook.toml`.
+    /// and `.gguf` (llama-server) model directories (following symlinked subfolders), merging any
+    /// `model.heylook.toml` sidecar as well as explicit `[[models]]` entries from `heylook.toml`.
     public static func discoverModels(
         in folders: [URL],
         explicitModels: [ExplicitModelEntry] = []
@@ -1857,23 +1915,92 @@ public struct HeylookConfig: Codable, Sendable, Equatable {
         var byID: [String: EngineDescription] = [:]
         let fm = FileManager.default
         let drafterSubfolderNames: Set<String> = ["mtp", "dspark", "dflash", "eagle3", "coreml", "ane"]
+        var visitedCanonicalRoots = Set<String>()
+        var rootQueue: [(scanURL: URL, aliasName: String?)] = []
 
         for root in folders {
-            let expandedRoot = URL(fileURLWithPath: (root.path as NSString).expandingTildeInPath).resolvingSymlinksInPath()
+            let expandedRoot = URL(fileURLWithPath: (root.path as NSString).expandingTildeInPath).resolvingSymlinksInPath().standardizedFileURL
             guard fm.fileExists(atPath: expandedRoot.path) else { continue }
+            if visitedCanonicalRoots.insert(expandedRoot.path).inserted {
+                rootQueue.append((expandedRoot, nil))
+            }
+        }
+
+        var visitedDirs = Set<String>()
+        var queueIndex = 0
+        while queueIndex < rootQueue.count {
+            let currentRoot = rootQueue[queueIndex]
+            queueIndex += 1
+            let expandedRoot = currentRoot.scanURL
+            let expandedRootStdPath = expandedRoot.standardizedFileURL.path
+
+            // If this queued entry is itself a symlinked checkpoint directory, inspect it directly.
+            if let aliasName = currentRoot.aliasName,
+               directoryHasRootCheckpointAssets(expandedRoot, fm: fm, drafterSubfolderNames: drafterSubfolderNames) {
+                let dirPath = expandedRootStdPath
+                if !visitedDirs.contains(dirPath) {
+                    visitedDirs.insert(dirPath)
+                    let aliasLower = aliasName.lowercased()
+                    let isDrafterAlias = drafterSubfolderNames.contains(aliasLower)
+                        || aliasLower.hasSuffix("-assistant")
+                        || aliasLower.hasSuffix("-mtp")
+                        || aliasLower.contains("-mtp-")
+                        || aliasLower.contains("-dspark-")
+                    if !isDrafterAlias {
+                        let configJSON = loadJSONDictionary(at: expandedRoot.appendingPathComponent("config.json"))
+                        let modelTypeLower = (configJSON?["model_type"] as? String)?.lowercased() ?? ""
+                        let isExcluded = modelTypeLower == "gemma4_assistant"
+                            || modelTypeLower.hasSuffix("_assistant")
+                            || modelTypeLower == "qwen3_tts"
+                            || modelTypeLower.hasSuffix("_tts")
+                            || isStandaloneASRCheckpoint(configJSON: configJSON)
+                        let hasGGUF = firstGGUFFile(in: expandedRoot) != nil
+                        let detectedProvider: EngineProviderKind = hasGGUF ? .gguf : .mlx
+                        let defaultPlacement: ComputePlacement = hasGGUF ? .ggufSubprocess : .mlxGPU
+                        if !isExcluded {
+                            let sidecar = loadSidecar(in: expandedRoot)
+                            let desc = buildEngineDescription(
+                                for: expandedRoot,
+                                detectedProvider: detectedProvider,
+                                defaultPlacement: defaultPlacement,
+                                primaryGGUFURL: hasGGUF ? firstGGUFFile(in: expandedRoot) : nil,
+                                configJSON: configJSON,
+                                explicitID: sidecar?.id ?? aliasName,
+                                explicitSidecar: sidecar
+                            )
+                            byID[desc.modelID] = desc
+                        }
+                    }
+                }
+                continue
+            }
+
             guard let enumerator = fm.enumerator(
                 at: expandedRoot,
-                includingPropertiesForKeys: [.isDirectoryKey],
+                includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
                 options: [.skipsHiddenFiles]
             ) else { continue }
 
-            var visitedDirs = Set<String>()
             var claimedCheckpointDirs = Set<String>()
-            let expandedRootStdPath = expandedRoot.standardizedFileURL.path
             for case let url as URL in enumerator {
-                let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+                let rvals = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                let isDir = rvals?.isDirectory == true
+                let isSymlink = rvals?.isSymbolicLink == true
                 let stdPath = url.standardizedFileURL.path
                 let parentPath = url.deletingLastPathComponent().standardizedFileURL.path
+
+                if isSymlink {
+                    let resolved = url.resolvingSymlinksInPath().standardizedFileURL
+                    var targetIsDir: ObjCBool = false
+                    if fm.fileExists(atPath: resolved.path, isDirectory: &targetIsDir), targetIsDir.boolValue {
+                        let linkLower = url.lastPathComponent.lowercased()
+                        if !drafterSubfolderNames.contains(linkLower),
+                           visitedCanonicalRoots.insert(resolved.path).inserted {
+                            rootQueue.append((resolved, url.lastPathComponent))
+                        }
+                        continue
+                    }
+                }
 
                 if isDir {
                     if claimedCheckpointDirs.contains(where: { parentPath == $0 || parentPath.hasPrefix($0 + "/") }) {
@@ -1971,6 +2098,9 @@ public struct HeylookConfig: Codable, Sendable, Equatable {
                     || modelTypeLower.hasSuffix("_assistant")
                     || modelTypeLower == "qwen3_tts"
                     || modelTypeLower.hasSuffix("_tts") {
+                    continue
+                }
+                if detectedProvider == .mlx && isStandaloneASRCheckpoint(configJSON: configJSON) {
                     continue
                 }
                 if let archs = configJSON?["architectures"] as? [String],
@@ -2177,12 +2307,16 @@ public struct HeylookConfig: Codable, Sendable, Equatable {
         let ggufHeader = primaryGGUFURL.flatMap { GGUFHeaderReader.readFileHeader(at: $0) }
         let speechBundleArch = provider == .coreai ? inspectSpeechRecognizerArchitecture(in: candidateDir) : nil
         let isSpeechBundle = speechBundleArch != nil
+        let paramsJSON: [String: Any]? = configJSON == nil
+            ? loadJSONDictionary(at: candidateDir.appendingPathComponent("params.json"))
+            : nil
         let coreAIMeta = provider == .coreai ? loadJSONDictionary(at: candidateDir.appendingPathComponent("metadata.json")) : nil
         let coreAILangArch = ((coreAIMeta?["language"] as? [String: Any])?["architecture"] as? String)
             ?? (coreAIMeta?["model_type"] as? String)
         let archString = speechBundleArch
             ?? (configJSON?["model_type"] as? String)
             ?? (configJSON?["architectures"] as? [String])?.first
+            ?? (paramsJSON != nil ? "mistral" : nil)
             ?? coreAILangArch
             ?? ggufHeader?.architecture
             ?? provider.rawValue
@@ -2211,7 +2345,10 @@ public struct HeylookConfig: Codable, Sendable, Equatable {
         } else if provider == .gguf {
             (mmprojHeader?.hasVisionEncoder == true) || (mmprojPath != nil && mmprojHeader == nil)
         } else {
-            ModelTemplateInfo.hasVisionConfiguration(in: candidateDir, configJSON: configJSON) || hasCoreAIVision
+            ModelTemplateInfo.hasVisionConfiguration(in: candidateDir, configJSON: configJSON)
+                || hasCoreAIVision
+                || (paramsJSON?["vision_encoder"] != nil)
+                || fm.fileExists(atPath: candidateDir.appendingPathComponent("model-vision.safetensors").path)
         }
         let hasVision = sidecar?.supportsVision ?? rawHasVision
         let hasAudio = isSpeechBundle
@@ -2240,6 +2377,8 @@ public struct HeylookConfig: Codable, Sendable, Equatable {
             ?? embeddingMaxSeq
             ?? (configJSON?["max_position_embeddings"] as? Int)
             ?? ((configJSON?["text_config"] as? [String: Any])?["max_position_embeddings"] as? Int)
+            ?? (paramsJSON?["max_position_embeddings"] as? Int)
+            ?? (paramsJSON?["max_seq_len"] as? Int)
             ?? coreAIMaxCtx
             ?? ggufHeader?.contextLength
             ?? (isSpeechBundle ? 448 : 8192)

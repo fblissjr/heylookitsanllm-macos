@@ -79,6 +79,7 @@ struct CachedVisionImage: @unchecked Sendable {
 /// Ensures repeat multimodal turns skip CPU resize/color-space work and produce identical media salts
 /// so `APCSnapshotCache` can reuse KV prefixes across matching image sets.
 final class VisionFeatureCache: @unchecked Sendable {
+    private let lock = NSLock()
     private let maxEntries: Int
     private let maxBytes: Int
     private var entries: [String: CachedVisionImage] = [:]
@@ -86,9 +87,21 @@ final class VisionFeatureCache: @unchecked Sendable {
     private(set) var hits: Int = 0
     private(set) var misses: Int = 0
 
-    init(maxEntries: Int = 16, maxBytes: Int = 512 * 1024 * 1024) {
-        self.maxEntries = max(1, maxEntries)
-        self.maxBytes = max(64 * 1024 * 1024, maxBytes)
+    static func hardwareScaledLimits(
+        snapshot: RAMFitMemorySnapshot = RAMFitCalculator.liveMemorySnapshot()
+    ) -> (maxEntries: Int, maxBytes: Int) {
+        let minBytes = 256 * 1024 * 1024
+        let maxCeiling = 4 * 1024 * 1024 * 1024
+        let shareBytes = Int(max(0, snapshot.workingSetGB) * 0.05 * 1_073_741_824.0)
+        let bytes = min(maxCeiling, max(minBytes, shareBytes))
+        let count = snapshot.workingSetGB >= 64.0 ? 64 : 16
+        return (count, bytes)
+    }
+
+    init(maxEntries: Int? = nil, maxBytes: Int? = nil) {
+        let defaults = Self.hardwareScaledLimits()
+        self.maxEntries = max(1, maxEntries ?? defaults.maxEntries)
+        self.maxBytes = max(64 * 1024 * 1024, maxBytes ?? defaults.maxBytes)
     }
 
     static func cacheKey(imageData: Data, geometryKey: String) -> String {
@@ -103,6 +116,8 @@ final class VisionFeatureCache: @unchecked Sendable {
     }
 
     func get(key: String) -> CachedVisionImage? {
+        lock.lock()
+        defer { lock.unlock() }
         guard var hit = entries[key] else {
             misses += 1
             return nil
@@ -116,6 +131,8 @@ final class VisionFeatureCache: @unchecked Sendable {
     }
 
     func insert(key: String, resizedImage: CIImage, width: Int, height: Int) {
+        lock.lock()
+        defer { lock.unlock() }
         let bytes = max(1, width * height * 4)
         let entry = CachedVisionImage(
             key: key,
@@ -132,6 +149,8 @@ final class VisionFeatureCache: @unchecked Sendable {
     }
 
     func clear() {
+        lock.lock()
+        defer { lock.unlock() }
         entries.removeAll()
         order.removeAll()
         hits = 0
@@ -176,23 +195,44 @@ final class APCSnapshotCache: @unchecked Sendable {
         let isHybridOrSWA: Bool
     }
 
+    private let lock = NSLock()
     private let maxEntries: Int
     private var entries: [Entry] = []
     private var evictedDueToMemory = false
 
-    init(maxEntries: Int = 16) {
-        self.maxEntries = max(1, maxEntries)
+    static func hardwareScaledDefaultMaxEntries(
+        snapshot: RAMFitMemorySnapshot = RAMFitCalculator.liveMemorySnapshot()
+    ) -> Int {
+        if snapshot.workingSetGB >= 64.0 { return 64 }
+        if snapshot.workingSetGB >= 32.0 { return 32 }
+        return 16
     }
 
-    var isEmpty: Bool { entries.isEmpty }
+    init(maxEntries: Int? = nil) {
+        self.maxEntries = max(1, maxEntries ?? Self.hardwareScaledDefaultMaxEntries())
+    }
+
+    var isEmpty: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries.isEmpty
+    }
 
     func reset() {
+        lock.lock()
+        defer { lock.unlock() }
         entries.removeAll()
         evictedDueToMemory = false
     }
 
     func pruneForMemoryPressureIfNeeded(minHeadroomGB: Double = 2.0) {
         let mem = RAMFitCalculator.liveMemorySnapshot()
+        lock.lock()
+        defer { lock.unlock() }
+        pruneUnlocked(mem: mem, minHeadroomGB: minHeadroomGB)
+    }
+
+    private func pruneUnlocked(mem: RAMFitMemorySnapshot, minHeadroomGB: Double = 2.0) {
         if mem.reclaimableGB < minHeadroomGB && !entries.isEmpty {
             let removeCount = max(1, entries.count / 2)
             let sorted = entries.sorted { $0.lastUsedAt < $1.lastUsedAt }
@@ -207,7 +247,10 @@ final class APCSnapshotCache: @unchecked Sendable {
         mediaSalt: String,
         isHybridOrSWA: Bool
     ) -> APCSnapshotMatch {
-        pruneForMemoryPressureIfNeeded()
+        let mem = RAMFitCalculator.liveMemorySnapshot()
+        lock.lock()
+        defer { lock.unlock() }
+        pruneUnlocked(mem: mem)
 
         guard !entries.isEmpty else {
             let cause = evictedDueToMemory ? "memory" : "cold"
@@ -303,6 +346,8 @@ final class APCSnapshotCache: @unchecked Sendable {
         isHybridOrSWA: Bool
     ) {
         guard !tokenIDs.isEmpty, !caches.isEmpty else { return }
+        lock.lock()
+        defer { lock.unlock() }
         // Deduplicate exact tokenIDs + mediaSalt branch.
         if let existingIdx = entries.firstIndex(where: { $0.tokenIDs == tokenIDs && $0.mediaSalt == mediaSalt }) {
             entries.remove(at: existingIdx)
@@ -716,7 +761,7 @@ struct LeviathanMTPTokenIterator: TokenIteratorProtocol, MTPStatsCollecting {
     private mutating func prepare(input: LMInput, prefill: PrefillParameters) throws {
         targetProcessor?.prompt(input.text.tokens)
         prefill.prefix?(processedTokensCount)
-        let inputLength = input.text.tokens.dim(1)
+        let inputLength = input.text.tokens.dim(-1)
 
         var prefillState = Self.persistentTargetState(from: mainState) ?? LMOutput.State()
         prefillState[mtpEmitFlagKey] = true
@@ -724,9 +769,10 @@ struct LeviathanMTPTokenIterator: TokenIteratorProtocol, MTPStatsCollecting {
 
         switch try mainModel.prepare(input, cache: mainCache, state: prefillState, prefill: prefill) {
         case .tokens(let tokens):
-            let remaining = tokens.tokens.dim(1)
+            let remaining = tokens.tokens.dim(-1)
             processedTokensCount += Swift.max(0, inputLength - remaining)
-            let result = mainModel(tokens[text: .newAxis], cache: mainCache, state: prefillState)
+            let batchedTokens = tokens.tokens.ndim == 1 ? tokens[text: .newAxis] : tokens
+            let result = mainModel(batchedTokens, cache: mainCache, state: prefillState)
             processedTokensCount += remaining
             var logits = result.logits[0..., -1, 0...]
             logits = targetProcessor?.process(logits: logits) ?? logits

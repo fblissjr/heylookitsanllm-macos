@@ -68,8 +68,9 @@ public actor MLXSwiftProvider: InferenceProvider {
 
     #if canImport(MLX) && canImport(MLXLMCommon) && canImport(MLXLLM) && canImport(Tokenizers)
     private final class MLXRuntimeBox: @unchecked Sendable {
-        let apcCache = APCSnapshotCache(maxEntries: 16)
-        let visionCache = VisionFeatureCache(maxEntries: 16)
+        private let lock = NSLock()
+        let apcCache = APCSnapshotCache()
+        let visionCache = VisionFeatureCache()
         var mtpDrafter: (any MTPDrafterModel)?
         var draftLanguageModel: (any LanguageModel)?
         var didAttemptDrafterLoad: Bool = false
@@ -82,6 +83,12 @@ public actor MLXSwiftProvider: InferenceProvider {
         var constraintOrder: [String] = []
         let maxConstraintTemplates: Int = 16
         #endif
+
+        func withLock<T>(_ body: () throws -> T) rethrows -> T {
+            lock.lock()
+            defer { lock.unlock() }
+            return try body()
+        }
     }
     private var loadedContainer: ModelContainer?
     private var loadedTokenizer: (any MLXLMCommon.Tokenizer)?
@@ -159,7 +166,9 @@ public actor MLXSwiftProvider: InferenceProvider {
     public func observedContractState() async -> ObservedContractState {
         let hasLiveSpec: Bool
         #if canImport(MLX) && canImport(MLXLMCommon) && canImport(MLXLLM) && canImport(Tokenizers)
-        hasLiveSpec = (runtimeBox.mtpDrafter != nil || runtimeBox.draftLanguageModel != nil)
+        hasLiveSpec = runtimeBox.withLock {
+            runtimeBox.mtpDrafter != nil || runtimeBox.draftLanguageModel != nil
+        }
         #else
         hasLiveSpec = false
         #endif
@@ -202,8 +211,7 @@ public actor MLXSwiftProvider: InferenceProvider {
         #if canImport(MLX) && canImport(MLXLMCommon) && canImport(MLXLLM) && canImport(Tokenizers)
         let hadMLXState = loadedContainer != nil
             || !runtimeBox.apcCache.isEmpty
-            || runtimeBox.mtpDrafter != nil
-            || runtimeBox.draftLanguageModel != nil
+            || runtimeBox.withLock { runtimeBox.mtpDrafter != nil || runtimeBox.draftLanguageModel != nil }
         runtimeBox.apcCache.reset()
         runtimeBox.visionCache.clear()
         if hadMLXState {
@@ -220,17 +228,19 @@ public actor MLXSwiftProvider: InferenceProvider {
         #if canImport(MLX) && canImport(MLXLMCommon) && canImport(MLXLLM) && canImport(Tokenizers)
         loadedContainer = nil
         loadedTokenizer = nil
-        runtimeBox.mtpDrafter = nil
-        runtimeBox.draftLanguageModel = nil
-        runtimeBox.didAttemptDrafterLoad = false
-        #if canImport(MLXGuidedGeneration)
-        runtimeBox.grammarTokenizer = nil
-        runtimeBox.closingBias = nil
-        runtimeBox.whitespaceBias = nil
-        runtimeBox.whitespaceTokenIDs = []
-        runtimeBox.constraintTemplates.removeAll()
-        runtimeBox.constraintOrder.removeAll()
-        #endif
+        runtimeBox.withLock {
+            runtimeBox.mtpDrafter = nil
+            runtimeBox.draftLanguageModel = nil
+            runtimeBox.didAttemptDrafterLoad = false
+            #if canImport(MLXGuidedGeneration)
+            runtimeBox.grammarTokenizer = nil
+            runtimeBox.closingBias = nil
+            runtimeBox.whitespaceBias = nil
+            runtimeBox.whitespaceTokenIDs = []
+            runtimeBox.constraintTemplates.removeAll()
+            runtimeBox.constraintOrder.removeAll()
+            #endif
+        }
         #endif
     }
 
@@ -403,6 +413,12 @@ public actor MLXSwiftProvider: InferenceProvider {
             if isContinuation {
                 let err = ProviderExecutionError.invalidRequest(
                     detail: "response_format cannot be combined with a continuation request."
+                )
+                return AsyncThrowingStream { $0.finish(throwing: err) }
+            }
+            if templateInfo.thinkingControls.supportsThinking && !templateInfo.thinkingControls.canDisableThinking {
+                let err = ProviderExecutionError.invalidRequest(
+                    detail: "response_format cannot be used with a chat template whose thinking block cannot be disabled."
                 )
                 return AsyncThrowingStream { $0.finish(throwing: err) }
             }
@@ -587,6 +603,18 @@ public actor MLXSwiftProvider: InferenceProvider {
     #endif
 
     #if canImport(MLX) && canImport(MLXLMCommon) && canImport(MLXLLM) && canImport(Tokenizers)
+    /// Slices `LMInput.Text` along its sequence dimension for both 1D `[T]` text inputs
+    /// and 2D `[1, T]` VLM processor outputs so Turn 2 APC hits never collapse axis 0.
+    static func slicePromptText(_ text: LMInput.Text, from offset: Int) -> LMInput.Text {
+        guard offset > 0 else { return text }
+        if text.tokens.ndim == 2 {
+            let slicedTokens = text.tokens[0..., offset...]
+            let slicedMask = text.mask.map { $0.ndim >= 2 ? $0[0..., offset...] : $0[offset...] }
+            return LMInput.Text(tokens: slicedTokens, mask: slicedMask)
+        }
+        return text[offset...]
+    }
+
     private func updateObservedKVState(cachedTokens: Int, sliceTruncated: Bool, isHybrid: Bool) {
         kvSession.cachedTokenCount = cachedTokens
         if sliceTruncated {
@@ -654,8 +682,12 @@ public actor MLXSwiftProvider: InferenceProvider {
     }
 
     private func ensureSpeculativeDrafterLoadedIfAvailable(loader: any TokenizerLoader) async {
-        guard !runtimeBox.didAttemptDrafterLoad else { return }
-        runtimeBox.didAttemptDrafterLoad = true
+        let shouldAttempt = runtimeBox.withLock {
+            if runtimeBox.didAttemptDrafterLoad { return false }
+            runtimeBox.didAttemptDrafterLoad = true
+            return true
+        }
+        guard shouldAttempt else { return }
         guard let drafterPath = kvSession.speculativeDrafterPath,
               !drafterPath.isEmpty,
               Self.hasSafetensorsWeights(at: drafterPath)
@@ -672,14 +704,14 @@ public actor MLXSwiftProvider: InferenceProvider {
                    configuration: drafterCfg,
                    tokenizerLoader: loader
                ) {
-                runtimeBox.mtpDrafter = vlmMTP.model
+                runtimeBox.withLock { runtimeBox.mtpDrafter = vlmMTP.model }
                 return
             }
             if let llmMTP = try? await MTPDrafterModelFactory.shared._load(
                 configuration: drafterCfg,
                 tokenizerLoader: loader
             ) {
-                runtimeBox.mtpDrafter = llmMTP.model
+                runtimeBox.withLock { runtimeBox.mtpDrafter = llmMTP.model }
                 return
             }
         }
@@ -688,7 +720,7 @@ public actor MLXSwiftProvider: InferenceProvider {
                configuration: drafterCfg,
                tokenizerLoader: loader
            ) {
-            runtimeBox.draftLanguageModel = draftCtx.model
+            runtimeBox.withLock { runtimeBox.draftLanguageModel = draftCtx.model }
             if kvSession.speculativeMode == nil {
                 kvSession.speculativeMode = "draft-model"
             }
@@ -760,10 +792,15 @@ public actor MLXSwiftProvider: InferenceProvider {
             if let presPen = effectiveSampling.presencePenalty {
                 genParamsDraft.presencePenalty = Float(presPen)
             }
+            let liveMem = RAMFitCalculator.liveMemorySnapshot()
+            if liveMem.workingSetGB >= 64.0 {
+                genParamsDraft.prefill.stepSize = 2048
+            }
             genParamsDraft.prefill.progress = { processed, total in
                 eventCont.yield(.progress(processed: processed, total: total))
             }
             let genParams = genParamsDraft
+            let configuredBlockSize = max(2, sidecar?.draftBlockSize ?? 4)
 
             let rendered = try HeylookConfig.renderPromptDetailed(
                 in: modelDirURL,
@@ -1037,13 +1074,16 @@ public actor MLXSwiftProvider: InferenceProvider {
                     let whitespaceBias: MLXArray
                     let whitespaceTokenIDs: Set<Int>
                     do {
-                        if let cachedTok = box.grammarTokenizer,
-                           let cachedClose = box.closingBias,
-                           let cachedWS = box.whitespaceBias {
-                            grammarTokenizer = cachedTok
-                            closingBias = cachedClose
-                            whitespaceBias = cachedWS
-                            whitespaceTokenIDs = box.whitespaceTokenIDs
+                        if let cached = box.withLock({ () -> (GrammarTokenizer, MLXArray, MLXArray, Set<Int>)? in
+                            guard let t = box.grammarTokenizer,
+                                  let c = box.closingBias,
+                                  let w = box.whitespaceBias else { return nil }
+                            return (t, c, w, box.whitespaceTokenIDs)
+                        }) {
+                            grammarTokenizer = cached.0
+                            closingBias = cached.1
+                            whitespaceBias = cached.2
+                            whitespaceTokenIDs = cached.3
                         } else {
                             let vocab = TokenizerVocabExtractor.extractForGrammar(from: context.tokenizer)
                             let builtTok = try GrammarTokenizer(
@@ -1056,10 +1096,12 @@ public actor MLXSwiftProvider: InferenceProvider {
                                 eosTokenId: context.tokenizer.eosTokenId
                             )
                             let (builtWS, builtWSIDs) = WhitespaceTokenBias.compute(tokenizer: context.tokenizer)
-                            box.grammarTokenizer = builtTok
-                            box.closingBias = builtClose
-                            box.whitespaceBias = builtWS
-                            box.whitespaceTokenIDs = builtWSIDs
+                            box.withLock {
+                                box.grammarTokenizer = builtTok
+                                box.closingBias = builtClose
+                                box.whitespaceBias = builtWS
+                                box.whitespaceTokenIDs = builtWSIDs
+                            }
                             grammarTokenizer = builtTok
                             closingBias = builtClose
                             whitespaceBias = builtWS
@@ -1073,9 +1115,12 @@ public actor MLXSwiftProvider: InferenceProvider {
 
                     let constraint: GrammarConstraint
                     do {
-                        if let template = box.constraintTemplates[schemaJSON] {
+                        if let template = box.withLock({ () -> GrammarConstraint? in
+                            guard let t = box.constraintTemplates[schemaJSON] else { return nil }
                             box.constraintOrder.removeAll { $0 == schemaJSON }
                             box.constraintOrder.append(schemaJSON)
+                            return t
+                        }) {
                             constraint = try template.freshMatcher()
                         } else {
                             let template = try GrammarConstraint(
@@ -1084,11 +1129,13 @@ public actor MLXSwiftProvider: InferenceProvider {
                                 fastForward: true,
                                 hostTokenizer: context.tokenizer
                             )
-                            box.constraintTemplates[schemaJSON] = template
-                            box.constraintOrder.append(schemaJSON)
-                            while box.constraintOrder.count > box.maxConstraintTemplates {
-                                let evicted = box.constraintOrder.removeFirst()
-                                box.constraintTemplates.removeValue(forKey: evicted)
+                            box.withLock {
+                                box.constraintTemplates[schemaJSON] = template
+                                box.constraintOrder.append(schemaJSON)
+                                while box.constraintOrder.count > box.maxConstraintTemplates {
+                                    let evicted = box.constraintOrder.removeFirst()
+                                    box.constraintTemplates.removeValue(forKey: evicted)
+                                }
                             }
                             constraint = try template.freshMatcher()
                         }
@@ -1195,7 +1242,7 @@ public actor MLXSwiftProvider: InferenceProvider {
                 let reusedTokens: Int
                 if let matchedCaches = apcMatch.caches, apcMatch.reusedPrefixTokens > 0 {
                     activeCaches = matchedCaches
-                    effInput = LMInput(text: lmInput.text[apcMatch.reusedPrefixTokens...])
+                    effInput = LMInput(text: Self.slicePromptText(lmInput.text, from: apcMatch.reusedPrefixTokens))
                     reusedTokens = apcMatch.reusedPrefixTokens
                 } else {
                     activeCaches = try context.model.newCache(parameters: genParams)
@@ -1218,9 +1265,12 @@ public actor MLXSwiftProvider: InferenceProvider {
 
                 let hasMedia = (lmInput.image != nil || lmInput.video != nil || lmInput.audio != nil)
                 let allowMMMTP = spec.allowsMTPAfterMultimodalPrefill(sig)
+                let (liveMTP, liveDraftLM) = box.withLock {
+                    (box.mtpDrafter, box.draftLanguageModel)
+                }
                 var mutableIter: PreparedIterator
                 if (!hasMedia || allowMMMTP),
-                   let mtp = box.mtpDrafter,
+                   let mtp = liveMTP,
                    mtp.isCompatible(with: context.model) {
                     if !mtp.requiresGreedySampling,
                        let leviathan = try? LeviathanMTPTokenIterator(
@@ -1231,7 +1281,7 @@ public actor MLXSwiftProvider: InferenceProvider {
                            mainState: apcMatch.state,
                            parameters: genParams,
                            processor: thinkingProc,
-                           blockSize: 4,
+                           blockSize: configuredBlockSize,
                            draftMaxContext: sig.draftMaxContext
                        ) {
                         mutableIter = .leviathanMTP(leviathan)
@@ -1242,12 +1292,12 @@ public actor MLXSwiftProvider: InferenceProvider {
                             drafter: mtp,
                             mainCache: activeCaches,
                             parameters: genParams,
-                            blockSize: 4
+                            blockSize: configuredBlockSize
                         )
                         mutableIter = .standardMTP(stdMTP)
                     }
                 } else if !hasMedia,
-                          let draftLM = box.draftLanguageModel {
+                          let draftLM = liveDraftLM {
                     let specIt = try SpeculativeTokenIterator(
                         input: effInput,
                         mainModel: context.model,
@@ -1255,7 +1305,7 @@ public actor MLXSwiftProvider: InferenceProvider {
                         mainCache: activeCaches,
                         mainState: apcMatch.state,
                         parameters: genParams,
-                        numDraftTokens: 2
+                        numDraftTokens: max(1, configuredBlockSize - 1)
                     )
                     mutableIter = .speculative(specIt)
                 } else {

@@ -506,7 +506,11 @@ public enum RAMFitCalculator {
         let kType = (overrides.cacheTypeK ?? sidecarK ?? "").lowercased()
         let vType = (overrides.cacheTypeV ?? sidecarV ?? "").lowercased()
         let kvScheme = (overrides.kvScheme ?? "").lowercased()
-        let kvBits = overrides.kvBits
+        let sidecarKVBits: Int? = sidecar?.kvBits ?? {
+            if case .int(let b)? = sidecar?.extraConfig["kv_bits"] { return b }
+            return nil
+        }()
+        let kvBits = overrides.kvBits ?? sidecarKVBits
 
         let elemBytes: Double
         if let kvBits, kvBits > 0 {
@@ -523,7 +527,7 @@ public enum RAMFitCalculator {
             elemBytes = 2.0 // FP16 / BF16 default
         }
 
-        // Read architectural geometry from config.json when present
+        // Read architectural geometry from config.json (or Mistral params.json) when present
         let modelDir = modelURL.hasDirectoryPath ? modelURL : modelURL.deletingLastPathComponent()
         if let cfgData = try? Data(contentsOf: modelDir.appendingPathComponent("config.json")),
            let raw = try? JSONSerialization.jsonObject(with: cfgData) as? [String: Any] {
@@ -556,6 +560,16 @@ public enum RAMFitCalculator {
             } else {
                 totalBytes = Double(clampedCtx) * 2.0 * Double(layers) * Double(kvHeads) * Double(headDim) * elemBytes
             }
+            return totalBytes * 1.15
+        }
+        if let paramsData = try? Data(contentsOf: modelDir.appendingPathComponent("params.json")),
+           let params = try? JSONSerialization.jsonObject(with: paramsData) as? [String: Any] {
+            let layers = (params["n_layers"] as? Int) ?? 32
+            let nHeads = (params["n_heads"] as? Int) ?? 32
+            let kvHeads = (params["n_kv_heads"] as? Int) ?? nHeads
+            let headDim = (params["head_dim"] as? Int)
+                ?? (((params["dim"] as? Int) ?? 4096) / max(1, nHeads))
+            let totalBytes = Double(clampedCtx) * 2.0 * Double(layers) * Double(kvHeads) * Double(headDim) * elemBytes
             return totalBytes * 1.15
         }
 

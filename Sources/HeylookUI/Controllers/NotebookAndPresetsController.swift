@@ -167,6 +167,7 @@ public final class NotebookAndPresetsController {
     // MARK: - Store & Remote Refresh
 
     public func seedDefaultPresetsIfNeeded() {
+        _ = try? store.seedBundledStarterPresetsIfEmpty()
         presets = (try? store.listPresets()) ?? []
     }
 

@@ -4,6 +4,10 @@ import Testing
 @testable import HeylookCore
 @testable import HeylookEngines
 @testable import HeylookServer
+#if canImport(MLX) && canImport(MLXLMCommon)
+import MLX
+import MLXLMCommon
+#endif
 
 @Suite("Sampler Cascade, Render-Probed Templates, TOMLCodec & GGUF Metadata Suite")
 struct SamplerAndTemplateTests {
@@ -477,4 +481,119 @@ struct SamplerAndTemplateTests {
         let drafterPair = HeylookConfig.discoverDrafter(in: targetDir, provider: .mlx, sidecar: nil)
         #expect(drafterPair.specType == "draft-mtp")
     }
+
+    @Test("Discovery follows symlinked folders, filters standalone ASR, parses Mistral params.json, and round-trips draft_block_size/kv_bits")
+    func testSymlinkDiscoveryASRFilteringMistralParamsAndSidecarFields() throws {
+        let sandbox = try TestTempSandbox(prefix: "heylook_storage_llms")
+        defer { sandbox.cleanup() }
+        let fm = FileManager.default
+
+        // 1. Symlinked model directory (`Inkling-2-Mini` -> external sibling target)
+        let externalTarget = sandbox.rootURL.appendingPathComponent("external_inkling", isDirectory: true)
+        let vendorDir = sandbox.modelsDir.appendingPathComponent("thinkingmachines", isDirectory: true)
+        try fm.createDirectory(at: externalTarget, withIntermediateDirectories: true)
+        try fm.createDirectory(at: vendorDir, withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: externalTarget.appendingPathComponent("model.safetensors"))
+        try #"{"model_type":"llama","hidden_size":2048,"num_hidden_layers":16}"#.write(
+            to: externalTarget.appendingPathComponent("config.json"), atomically: true, encoding: .utf8
+        )
+        try #"{"temperature":1.0}"#.write(
+            to: externalTarget.appendingPathComponent("generation_config.json"), atomically: true, encoding: .utf8
+        )
+        try "top_p = 1.0\nreasoning_effort = \"medium\"\ndraft_block_size = 3\nkv_bits = 8\n".write(
+            to: externalTarget.appendingPathComponent("model.heylook.toml"), atomically: true, encoding: .utf8
+        )
+        try fm.createSymbolicLink(
+            at: vendorDir.appendingPathComponent("Inkling-2-Mini"),
+            withDestinationURL: externalTarget
+        )
+
+        // 2. Standalone ASR checkpoints must be excluded from `[mlx]` chat discovery
+        for (name, cfgBody) in [
+            ("nemotron-asr", #"{"model_type":"nemotron_asr","target":"nemo.collections.asr.models.EncDecRNNTBPEModel"}"#),
+            ("parakeet-tdt", #"{"rnnt_reduction":"mean_volume","model_defaults":{"tdt_durations":[0,1,2,3,4]}}"#),
+            ("cohere-asr", #"{"model_type":"cohere_asr_v2","architectures":["CohereAsrV2ForConditionalGeneration"]}"#),
+        ] {
+            let dir = sandbox.modelsDir.appendingPathComponent("audio/\(name)", isDirectory: true)
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            try Data("{}".utf8).write(to: dir.appendingPathComponent("model.safetensors"))
+            try cfgBody.write(to: dir.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+        }
+
+        // 3. Mistral checkpoint with `params.json`, `model-mtp.safetensors`, and `model-vision.safetensors`
+        let mistralDir = sandbox.modelsDir.appendingPathComponent("mistral/NemoChonk", isDirectory: true)
+        try fm.createDirectory(at: mistralDir, withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: mistralDir.appendingPathComponent("model-00001-of-00001.safetensors"))
+        try Data("{}".utf8).write(to: mistralDir.appendingPathComponent("model-mtp.safetensors"))
+        try Data("{}".utf8).write(to: mistralDir.appendingPathComponent("model-vision.safetensors"))
+        try #"{"dim":3072,"n_layers":72,"head_dim":256,"n_heads":16,"n_kv_heads":1,"max_position_embeddings":1048576}"#.write(
+            to: mistralDir.appendingPathComponent("params.json"), atomically: true, encoding: .utf8
+        )
+
+        let discovered = HeylookConfig(scanFolders: [sandbox.modelsDir.path]).discoverConfiguredModels()
+        let ids = discovered.map(\.modelID)
+        #expect(ids.contains("Inkling-2-Mini"))
+        #expect(ids.contains("NemoChonk"))
+        #expect(!ids.contains("nemotron-asr"))
+        #expect(!ids.contains("parakeet-tdt"))
+        #expect(!ids.contains("cohere-asr"))
+
+        let inkling = try #require(discovered.first(where: { $0.modelID == "Inkling-2-Mini" }))
+        let inklingSidecar = try #require(HeylookConfig.loadSidecar(in: URL(fileURLWithPath: inkling.modelPath)))
+        #expect(inklingSidecar.draftBlockSize == 3)
+        #expect(inklingSidecar.kvBits == 8)
+        #expect(inklingSidecar.sampling.topP == 1.0)
+        #expect(inklingSidecar.sampling.thinkingDepth == "medium")
+        let roundTrip = ModelSidecarConfig.parseTOML(inklingSidecar.toTOML())
+        #expect(roundTrip.draftBlockSize == 3)
+        #expect(roundTrip.kvBits == 8)
+
+        let nemo = try #require(discovered.first(where: { $0.modelID == "NemoChonk" }))
+        #expect(nemo.architecture.value == "mistral")
+        #expect(nemo.contextSize.value == 1_048_576)
+        #expect(nemo.supportsVision.value == true)
+        #expect(nemo.speculativeDrafter.value?.hasSuffix("NemoChonk") == true)
+
+        // RAMFit uses params.json geometry (n_kv_heads=1) and sidecar kv_bits
+        let fitFP16 = RAMFitCalculator.assess(for: nemo, overrides: .init(ctxSize: 32768))
+        let fitQ8 = RAMFitCalculator.assess(for: nemo, overrides: .init(ctxSize: 32768, kvBits: 8))
+        #expect(fitQ8.kvGB < fitFP16.kvGB)
+
+        // 4. BundledStarterPresets: 12 settings-only presets seeded idempotently while fresh SQLiteStore starts empty
+        #expect(BundledStarterPresets.all.count == 12)
+        #expect(BundledStarterPresets.all.allSatisfy { $0.scope == "sampler" && $0.systemPrompt == nil })
+        let dbURL = sandbox.rootURL.appendingPathComponent("presets_seed.sqlite")
+        let store = try SQLiteStore(databaseURL: dbURL)
+        #expect(try store.listPresets().isEmpty)
+        let firstSeed = try store.seedBundledStarterPresetsIfEmpty()
+        #expect(firstSeed == 12)
+        let secondSeed = try store.seedBundledStarterPresetsIfEmpty()
+        #expect(secondSeed == 0)
+        #expect(try store.listPresets().count == 12)
+    }
+
+    #if canImport(MLX) && canImport(MLXLMCommon)
+    @Test("MLXSwiftProvider slices 1D and 2D LMInput.Text along sequence axis and scales caches for 192 GB hosts")
+    func testMLXSlicingAndHardwareCacheScaling() {
+        let oneD = LMInput.Text(tokens: MLXArray([10, 20, 30, 40, 50]))
+        let sliced1D = MLXSwiftProvider.slicePromptText(oneD, from: 2)
+        #expect(sliced1D.tokens.asArray(Int.self) == [30, 40, 50])
+
+        let twoD = LMInput.Text(tokens: MLXArray([10, 20, 30, 40, 50]).expandedDimensions(axis: 0))
+        let sliced2D = MLXSwiftProvider.slicePromptText(twoD, from: 2)
+        #expect(sliced2D.tokens.shape == [1, 3])
+        #expect(sliced2D.tokens.asArray(Int.self) == [30, 40, 50])
+
+        let workstationSnap = RAMFitMemorySnapshot(totalGB: 192, reclaimableGB: 160, workingSetGB: 160)
+        let mobileSnap = RAMFitMemorySnapshot(totalGB: 12, reclaimableGB: 8, workingSetGB: 8)
+        #expect(APCSnapshotCache.hardwareScaledDefaultMaxEntries(snapshot: workstationSnap) == 64)
+        #expect(APCSnapshotCache.hardwareScaledDefaultMaxEntries(snapshot: mobileSnap) == 16)
+        let wsVision = VisionFeatureCache.hardwareScaledLimits(snapshot: workstationSnap)
+        let mobVision = VisionFeatureCache.hardwareScaledLimits(snapshot: mobileSnap)
+        #expect(wsVision.maxEntries == 64)
+        #expect(wsVision.maxBytes == 4 * 1024 * 1024 * 1024)
+        #expect(mobVision.maxEntries == 16)
+        #expect(mobVision.maxBytes < wsVision.maxBytes)
+    }
+    #endif
 }

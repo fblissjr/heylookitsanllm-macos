@@ -439,7 +439,11 @@ struct HeylookCLI {
             let cfg = HeylookConfig.loadDefault()
             let port = portOverride ?? UInt16(cfg.serverPort)
             let dbURL = HeylookConfig.defaultStoreURL
+            let storeDidExist = FileManager.default.fileExists(atPath: dbURL.path)
             let store = try SQLiteStore(databaseURL: dbURL)
+            if !storeDidExist {
+                _ = try? store.seedBundledStarterPresetsIfEmpty()
+            }
             let scheduler = ComputeScheduler(
                 maxLoadedGPUModels: cfg.maxLoadedModels,
                 maxQueueDepth: cfg.maxQueueDepth

@@ -2854,6 +2854,46 @@ public final class SQLiteStore: @unchecked Sendable {
         return out
     }
 
+    /// Seeds the 12 canonical settings-only starter presets if and only if the `presets` table is empty.
+    /// Deliberately NOT called in `SQLiteStore.init` so isolated contract-test stores start unseeded.
+    @discardableResult
+    public func seedBundledStarterPresetsIfEmpty() throws -> Int {
+        var inserted = 0
+        lock.lock()
+        do {
+            var countStmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM presets;", -1, &countStmt, nil) == SQLITE_OK else {
+                throw lastError()
+            }
+            defer { sqlite3_finalize(countStmt) }
+            let existingCount = sqlite3_step(countStmt) == SQLITE_ROW ? Int(sqlite3_column_int64(countStmt, 0)) : 0
+            if existingCount == 0 {
+                let now = Self.nowMillis()
+                try execute("BEGIN IMMEDIATE;")
+                do {
+                    for preset in BundledStarterPresets.all {
+                        var seeded = preset
+                        seeded.updatedUnixMs = now
+                        try insertPresetStrictUnlocked(seeded)
+                        inserted += 1
+                    }
+                    try execute("COMMIT;")
+                } catch {
+                    try? execute("ROLLBACK;")
+                    throw error
+                }
+            }
+            lock.unlock()
+        } catch {
+            lock.unlock()
+            throw error
+        }
+        if inserted > 0 {
+            emit(.presetsChanged)
+        }
+        return inserted
+    }
+
     // MARK: - Maintenance (`POST /v1/data/clear`)
 
     /// Clears conversations, messages, message_stats, media_blobs, and notebooks while preserving presets (`api.py:308`).
