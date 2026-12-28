@@ -53,11 +53,63 @@ public struct HeylookTransformersTokenizerLoader: MLXLMCommon.TokenizerLoader, S
         }
     }
 
+    private struct PieceTokenizerBridge: MLXLMCommon.Tokenizer {
+        let piece: CheckpointPieceTokenizer
+
+        func encode(text: String, addSpecialTokens: Bool) -> [Int] {
+            let body = piece.encode(text)
+            if addSpecialTokens {
+                return [piece.bosTokenID] + body + [piece.eosTokenID]
+            }
+            return body
+        }
+
+        func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String {
+            ""
+        }
+
+        func convertTokenToId(_ token: String) -> Int? {
+            if let id = piece.tokenID(for: token) { return id }
+            if token == "<bos>" { return piece.bosTokenID }
+            if token == "<eos>" { return piece.eosTokenID }
+            if token == "<unk>" { return piece.unkTokenID }
+            return nil
+        }
+
+        func convertIdToToken(_ id: Int) -> String? {
+            if id == piece.bosTokenID { return "<bos>" }
+            if id == piece.eosTokenID { return "<eos>" }
+            if id == piece.unkTokenID { return "<unk>" }
+            return nil
+        }
+
+        var bosToken: String? { "<bos>" }
+        var eosToken: String? { "<eos>" }
+        var unknownToken: String? { "<unk>" }
+
+        func applyChatTemplate(
+            messages: [[String: any Sendable]],
+            tools: [[String: any Sendable]]?,
+            additionalContext: [String: any Sendable]?
+        ) throws -> [Int] {
+            throw MLXLMCommon.TokenizerError.missingChatTemplate
+        }
+    }
+
     public init() {}
 
     public func load(from directory: URL) async throws -> any MLXLMCommon.Tokenizer {
-        let upstream = try await Tokenizers.AutoTokenizer.from(modelFolder: directory)
-        return TokenizerBridge(upstream: upstream)
+        do {
+            let upstream = try await Tokenizers.AutoTokenizer.from(modelFolder: directory)
+            return TokenizerBridge(upstream: upstream)
+        } catch {
+            if let piece = CheckpointPieceTokenizer.load(from: directory) {
+                return PieceTokenizerBridge(piece: piece)
+            }
+            throw EmbeddingEngineError.runtimeUnavailable(
+                "Tokenizer unavailable at '\(directory.path)': \(error.localizedDescription)"
+            )
+        }
     }
 }
 #endif
@@ -539,6 +591,10 @@ public struct CheckpointPieceTokenizer: Sendable {
             }
         }
         return nil
+    }
+
+    public func tokenID(for token: String) -> Int? {
+        tokenToID[token]
     }
 
     public func encode(_ text: String) -> [Int] {

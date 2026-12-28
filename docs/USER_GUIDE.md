@@ -16,9 +16,13 @@ Welcome to **`heylookitsanllm-macos`** (`heylook`) — a native **Swift 6.4 (`v6
 # Fast SwiftPM unit + wire contract test suite (pure Swift logic, SQLite, HTTP/SSE)
 swift test
 
-# Full native Xcode build (compiles Metal kernels -> default.metallib, links MLX/CoreAI packages & TCC signing)
+# Full native Xcode build (compiles Metal kernels -> default.metallib, links pinned MLX packages & TCC signing)
 ./scripts/build_native.sh build
 ./scripts/build_native.sh app
+
+# Compile & install portable Release heylook-cli + Metal bundles (pinned default or latest upstream main from source)
+./scripts/build_native.sh install
+./scripts/build_native.sh --latest-source install --install-app
 
 # Run the unified CLI against local checkpoints
 ./scripts/build_native.sh cli doctor
@@ -87,7 +91,10 @@ Heylook resolves each model's Jinja2 chat template in strict priority without mu
 | `HEYLOOK_DB_PATH` | Shared database override (`heylook.sqlite` or vector DB). |
 | `HEYLOOK_READONLY_MODEL_CONFIG=1` | Disables local `heylook.toml`, `model.heylook.toml`, and `chat_template.heylook.jinja` writes (`409` on local mutation endpoints; paired remote servers remain unaffected). |
 | `HEYLOOK_FRONTEND_DIR` | Optional directory of static web assets served from `/` with `ETag` + gzip (`zero SPA fallback`). |
-| `HEYLOOK_ENABLE_NATIVE_MLX=1` | Links `mlx-swift`, `mlx-swift-lm`, and `swift-transformers` remote SwiftPM dependencies. |
+| `HEYLOOK_ENABLE_NATIVE_MLX` | Enabled (`1`) by default (`HEYLOOK_DISABLE_NATIVE_MLX=1` or `HEYLOOK_ENABLE_NATIVE_MLX=0` disables remote MLX packages for offline builds). Links `mlx-swift`, `mlx-swift-lm` (incl. `MLXGuidedGeneration` & `MLXEmbedders`), and `swift-transformers`. |
+| `HEYLOOK_LATEST_SOURCE` | Enabled (`1`) by default so `Package.swift`, `build_native.sh`, and `update_dev_env.sh` pull and compile upstream `main` from source (`HEYLOOK_LATEST_SOURCE=0` or `HEYLOOK_PINNED_PACKAGES=1` / `--pinned` falls back to pinned revisions). |
+| `HEYLOOK_INSTALL_DIR` | Default CLI + Metal bundle install target for `./scripts/build_native.sh install` (`~/.heylook/bin`). |
+| `HEYLOOK_INSTALL_APP_DIR` | Default app bundle install target for `./scripts/build_native.sh install` (`<HOME>/Applications`). |
 | `HEYLOOK_ENABLE_COREAI=1` | Links optional `apple/coreai-models` package for `.aimodel` / `CoreAISpeech` execution. |
 
 ---

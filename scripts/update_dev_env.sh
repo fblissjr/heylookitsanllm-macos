@@ -10,8 +10,12 @@
 # Options:
 #   --upgrade-xcode     Install the latest Xcode prerelease via 'xcodes' and select it
 #   --update-xcodes     Update the 'xcodes' CLI binary to the latest GitHub release
-#   --update-packages   Run 'swift package update' across all optional remote packages
-#   --build             Run './scripts/build_native.sh build' after updating
+#   --update-packages   Pull latest upstream 'main' across remote SwiftPM packages (default)
+#   --latest-source     Track bleeding-edge upstream 'main' branches (default; HEYLOOK_LATEST_SOURCE=1)
+#   --pinned            Use fallback pinned revisions in Package.swift (HEYLOOK_LATEST_SOURCE=0)
+#   --build             Run './scripts/build_native.sh build' instead of full Release install
+#   --install           Compile & install Release heylook-cli (~/.heylook/bin) + HeylookWorkbench.app (default)
+#   --no-install        Skip native compile & install step
 #   --audit-xcode       Run 'sourcekit_mcp.py audit-xcode' against the active Xcode
 #   --force-downloads   Force re-downloading Metal toolchain and iOS Simulator even if installed
 #   --prune-old-sims    Delete older iOS Simulator disk images that do not match the active SDK
@@ -33,8 +37,10 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 UPGRADE_XCODE=0
 UPDATE_XCODES=0
-UPDATE_PACKAGES=0
+UPDATE_PACKAGES=1
+LATEST_SOURCE=1
 RUN_BUILD=0
+RUN_INSTALL=1
 AUDIT_XCODE=0
 FORCE_DOWNLOADS=0
 PRUNE_OLD_SIMS=0
@@ -57,8 +63,27 @@ while [[ $# -gt 0 ]]; do
             UPDATE_PACKAGES=1
             shift
             ;;
+        --latest-source|--from-source)
+            LATEST_SOURCE=1
+            UPDATE_PACKAGES=1
+            shift
+            ;;
+        --pinned)
+            LATEST_SOURCE=0
+            shift
+            ;;
         --build)
             RUN_BUILD=1
+            RUN_INSTALL=0
+            shift
+            ;;
+        --install)
+            RUN_INSTALL=1
+            shift
+            ;;
+        --no-install)
+            RUN_INSTALL=0
+            RUN_BUILD=0
             shift
             ;;
         --audit-xcode)
@@ -86,7 +111,7 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         -h|--help)
-            sed -n '2,27p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+            sed -n '2,29p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *)
@@ -272,13 +297,25 @@ fi
 if [[ "$UPDATE_PACKAGES" -eq 1 ]]; then
     echo ""
     echo "==> Updating remote SwiftPM dependencies (Package.resolved)..."
-    run_cmd env HEYLOOK_ENABLE_ALL_PACKAGES=1 xcrun swift package --package-path "$REPO_ROOT" update
+    run_cmd env HEYLOOK_ENABLE_ALL_PACKAGES=1 HEYLOOK_LATEST_SOURCE="$LATEST_SOURCE" xcrun swift package --package-path "$REPO_ROOT" update
 fi
 
-if [[ "$RUN_BUILD" -eq 1 ]]; then
+BUILD_EXTRA_FLAGS=()
+if [[ "$LATEST_SOURCE" -eq 0 ]]; then
+    BUILD_EXTRA_FLAGS+=(--pinned)
+elif [[ "$UPDATE_PACKAGES" -eq 1 ]]; then
+    # Step 6 already ran `swift package update` against upstream `main`; avoid pulling twice.
+    BUILD_EXTRA_FLAGS+=(--no-pull)
+fi
+
+if [[ "$RUN_INSTALL" -eq 1 ]]; then
+    echo ""
+    echo "==> Compiling & installing native Metal shaders + heylook-cli..."
+    run_cmd "$SCRIPT_DIR/build_native.sh" "${BUILD_EXTRA_FLAGS[@]+"${BUILD_EXTRA_FLAGS[@]}"}" install
+elif [[ "$RUN_BUILD" -eq 1 ]]; then
     echo ""
     echo "==> Building native Metal shaders & SwiftPM targets..."
-    run_cmd "$SCRIPT_DIR/build_native.sh" build
+    run_cmd "$SCRIPT_DIR/build_native.sh" "${BUILD_EXTRA_FLAGS[@]+"${BUILD_EXTRA_FLAGS[@]}"}" build
 fi
 
 echo ""

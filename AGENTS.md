@@ -42,8 +42,8 @@ Before modifying a subsystem, read the corresponding wiki page from `docs/wiki/`
 - Fast SwiftPM build & unit/contract test suite:
   - `swift build`
   - `swift test`
-  - Sandboxed test execution (when `/var/folders` module cache is restricted):
-    `GIT_CONFIG_GLOBAL=/dev/null TMPDIR=/tmp CLANG_MODULE_CACHE_PATH=/tmp/clang-cache swift test --disable-sandbox --scratch-path /tmp/heylook-build --cache-path /tmp/heylook-spm-cache -Xswiftc -module-cache-path -Xswiftc /tmp/swift-module-cache`
+  - Sandboxed offline test execution (when `/var/folders`, `/var/db/xcode_select_link`, or network is restricted; ensure gitignored `Package.resolved` is absent or temporarily moved aside):
+    `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer GIT_CONFIG_GLOBAL=/dev/null HEYLOOK_DISABLE_NATIVE_MLX=1 TMPDIR=/tmp CLANG_MODULE_CACHE_PATH=/tmp/clang-cache /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swift test --disable-sandbox --manifest-cache none --scratch-path /tmp/heylook-offline-build --cache-path /tmp/heylook-spm-cache -Xswiftc -module-cache-path -Xswiftc /tmp/swift-module-cache`
 - Live smoke probes against real checkpoints (builds `heylook-cli` with native MLX, serves on a free port with an isolated store, and tags each probe with its `PARITY_EXECUTION_PLAN.md` item; probe names: `./scripts/live_smoke.sh --build none --list`):
   - `./scripts/live_smoke.sh [--build swiftpm|xcode|none] [--model <id>]... [--only <probe,...>] [--report <path>]`
 - CLI commands:
@@ -61,14 +61,15 @@ Before modifying a subsystem, read the corresponding wiki page from `docs/wiki/`
   - `swift run heylook-cli eval-lab`
   - `swift run heylook-cli serve 8000`
 - Model conversion, export & agent skills sync scripts:
-  - One-command environment, Xcode, Metal, iOS Simulator, skills & `swift-lsp` plugin updater (set `MLX_SWIFT_LM_DIR`, `COREAI_REPO_DIR`, and `HEYLOOK_SKILLS_PLUGIN_URL` when overriding remote defaults): `./scripts/update_dev_env.sh [--upgrade-xcode] [--update-packages] [--build]`
+  - One-command environment, Xcode, Metal, iOS Simulator, skills, `swift-lsp`, and latest-from-source pull/compile/install updater (set `MLX_SWIFT_LM_DIR`, `COREAI_REPO_DIR`, and `HEYLOOK_SKILLS_PLUGIN_URL` when overriding remote defaults): `./scripts/update_dev_env.sh [--upgrade-xcode] [--pinned] [--build] [--no-install]`
   - Sync Apple Xcode 27.x (`xcrun agent skills export`), Xcode `AdditionalDocumentation`, and `coreai-models` skills (`COREAI_REPO_DIR`) into `.agents/skills/`: `./scripts/sync_agent_skills.sh`
   - Pure-Swift MLX quantization (`MLXLMCommon.convert`): `./scripts/build_native.sh cli convert-mlx <src-dir> <dst-dir> --bits 4 --group-size 64 --mode affine`
   - Core AI `.aimodel` export (`coreai-models` + `xcrun coreai-build`): `./scripts/export_coreai.sh [list|llm|gemma4|whisper|parakeet|embedding|compile] ...`
   - 3-Tower CoreML ANE `EmbeddingGemma 2` export (`coremltools` + `xcrun coremlcompiler`): `uv run --python 3.12 --with coremltools --with safetensors --with "torch<2.8" --with "numpy<2" python ./scripts/export_ane_coreml.py --compile`
-- Full native Xcode build (compiling Metal shaders `default.metallib` + linking `mlx-swift`, `mlx-swift-lm`, `swift-transformers`, and optional `coreai-models` via remote GitHub packages, plus TCC-hardened `Info.plist` and local `Apple Development` identity detection with ad-hoc fallback):
-  - `./scripts/build_native.sh build`
-  - `./scripts/build_native.sh test`
+- Full native Xcode source pull, build & install (**default practice**: pulls latest upstream `main` of `mlx-swift`, `mlx-swift-lm` incl. `MLXGuidedGeneration` & `MLXEmbedders`, `swift-transformers`, and optional `coreai-models`, compiles Metal shaders `default.metallib`, signs with local `Apple Development` identity or ad-hoc fallback, and installs Release binaries + `heylook-build.json`; pass `--pinned` only for fallback revision bisecting or `--no-pull` to reuse current `Package.resolved`):
+  - `./scripts/build_native.sh install [--with-coreai] [--no-app]`
+  - `./scripts/build_native.sh build [--with-coreai] [--no-pull]`
+  - `./scripts/build_native.sh test [--no-pull]`
   - `./scripts/build_native.sh app`
   - `./scripts/build_native.sh cli <subcommand>`
 
@@ -81,3 +82,4 @@ Before modifying a subsystem, read the corresponding wiki page from `docs/wiki/`
 5. **No Migration Code**: Solo deployment. Schema updates in `SQLiteStore` and `VectorStore` use idempotent `CREATE TABLE IF NOT EXISTS` or clean table recreation.
 6. **Git Hygiene**: Stage files explicitly by name (`git add <file>`), never `git add -A` or `git add .`.
 7. **Read-Only Model Config Mode**: Use `HEYLOOK_READONLY_MODEL_CONFIG=1` when running read-only (`409` on model/config/template writes).
+8. **Pull Latest Upstream & Compile From Source by Default**: `Package.swift`, `scripts/build_native.sh`, and `scripts/update_dev_env.sh` track upstream `main` (`HEYLOOK_LATEST_SOURCE=1` by default) and compile + install Release binaries from source (`./scripts/build_native.sh install`). Whenever touching engines, providers, embeddings, or upstream SwiftPM integrations, pull latest upstream `main`, compile, run `./scripts/build_native.sh --no-pull test`, and reinstall the live CLI and app bundle as standard practice (`--pinned` / `HEYLOOK_PINNED_PACKAGES=1` is reserved strictly for bisecting upstream regressions).

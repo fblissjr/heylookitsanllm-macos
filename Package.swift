@@ -3,16 +3,31 @@ import Foundation
 import PackageDescription
 
 let env = ProcessInfo.processInfo.environment
-let isXcode = (env["__CFBundleIdentifier"]?.contains("Xcode") == true)
-    || (env["XPC_SERVICE_NAME"]?.contains("Xcode") == true)
 let enableAll = env["HEYLOOK_ENABLE_ALL_PACKAGES"] == "1"
 let enableNativeMLX: Bool = {
     if env["HEYLOOK_DISABLE_NATIVE_MLX"] == "1" || env["HEYLOOK_ENABLE_NATIVE_MLX"] == "0" {
         return false
     }
-    return enableAll || env["HEYLOOK_ENABLE_NATIVE_MLX"] == "1" || isXcode
+    return true
 }()
 let enableCoreAI = enableAll || env["HEYLOOK_ENABLE_COREAI"] == "1"
+
+// Default practice: track and compile bleeding-edge upstream `main` branches from source
+// (`HEYLOOK_LATEST_SOURCE=1` by default). Set `HEYLOOK_LATEST_SOURCE=0` or
+// `HEYLOOK_PINNED_PACKAGES=1` (`./scripts/build_native.sh --pinned ...`) only when
+// bisecting against last-verified fallback revisions.
+let useLatestSource: Bool = {
+    if env["HEYLOOK_PINNED_PACKAGES"] == "1" || env["HEYLOOK_LATEST_SOURCE"] == "0" {
+        return false
+    }
+    return true
+}()
+let pinnedMLXSwiftRevision = env["HEYLOOK_MLX_SWIFT_REV"]
+    ?? "7dae91036c469b3df4ea454856925aca57076dd8"
+let pinnedMLXSwiftLMRevision = env["HEYLOOK_MLX_SWIFT_LM_REV"]
+    ?? "e1862000dc1abe22317b907bf56ca84e1d23ee01"
+let pinnedCoreAIRevision = env["HEYLOOK_COREAI_REV"]
+    ?? "946080521be64c390ab669dcd1ccccd8dc49ea47"
 
 var packageDependencies: [Package.Dependency] = []
 var coreDependencies: [Target.Dependency] = []
@@ -21,41 +36,73 @@ var enginesDependencies: [Target.Dependency] = ["HeylookCore", "HeylookEmbedding
 let serverDependencies: [Target.Dependency] = ["HeylookCore", "HeylookEmbeddings", "HeylookEngines"]
 
 if enableNativeMLX {
-    packageDependencies.append(contentsOf: [
-        .package(
-            url: "https://github.com/ml-explore/mlx-swift",
-            .upToNextMinor(from: "0.33.0")
-        ),
-        .package(
-            url: "https://github.com/ml-explore/mlx-swift-lm",
-            branch: "main"
-        ),
-        .package(
-            url: "https://github.com/huggingface/swift-transformers",
-            .upToNextMajor(from: "1.1.0")
-        ),
-    ])
+    if useLatestSource {
+        packageDependencies.append(contentsOf: [
+            .package(
+                url: "https://github.com/ml-explore/mlx-swift",
+                branch: "main"
+            ),
+            .package(
+                url: "https://github.com/ml-explore/mlx-swift-lm",
+                branch: "main"
+            ),
+            .package(
+                url: "https://github.com/huggingface/swift-transformers",
+                branch: "main"
+            ),
+        ])
+    } else {
+        packageDependencies.append(contentsOf: [
+            .package(
+                url: "https://github.com/ml-explore/mlx-swift",
+                revision: pinnedMLXSwiftRevision
+            ),
+            .package(
+                url: "https://github.com/ml-explore/mlx-swift-lm",
+                revision: pinnedMLXSwiftLMRevision
+            ),
+            .package(
+                url: "https://github.com/huggingface/swift-transformers",
+                .upToNextMajor(from: "1.1.0")
+            ),
+        ])
+    }
     coreDependencies.append(
         .product(name: "Transformers", package: "swift-transformers")
     )
-    let mlxProducts: [Target.Dependency] = [
+    let sharedMLXProducts: [Target.Dependency] = [
         .product(name: "MLX", package: "mlx-swift"),
         .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
         .product(name: "MLXLLM", package: "mlx-swift-lm"),
         .product(name: "MLXVLM", package: "mlx-swift-lm"),
         .product(name: "Transformers", package: "swift-transformers"),
     ]
-    embeddingsDependencies.append(contentsOf: mlxProducts)
-    enginesDependencies.append(contentsOf: mlxProducts)
+    embeddingsDependencies.append(contentsOf: sharedMLXProducts)
+    embeddingsDependencies.append(
+        .product(name: "MLXEmbedders", package: "mlx-swift-lm")
+    )
+    enginesDependencies.append(contentsOf: sharedMLXProducts)
+    enginesDependencies.append(
+        .product(name: "MLXGuidedGeneration", package: "mlx-swift-lm")
+    )
 }
 
 if enableCoreAI {
-    packageDependencies.append(
-        .package(
-            url: "https://github.com/apple/coreai-models",
-            branch: "main"
+    if useLatestSource {
+        packageDependencies.append(
+            .package(
+                url: "https://github.com/apple/coreai-models",
+                branch: "main"
+            )
         )
-    )
+    } else {
+        packageDependencies.append(
+            .package(
+                url: "https://github.com/apple/coreai-models",
+                revision: pinnedCoreAIRevision
+            )
+        )
+    }
     enginesDependencies.append(contentsOf: [
         .product(name: "CoreAILM", package: "coreai-models"),
         .product(name: "CoreAISpeech", package: "coreai-models"),
