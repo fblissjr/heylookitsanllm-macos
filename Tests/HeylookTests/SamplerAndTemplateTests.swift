@@ -520,6 +520,20 @@ struct SamplerAndTemplateTests {
             try cfgBody.write(to: dir.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
         }
 
+        // 2b. Symlinked CoreAI speech bundle must classify as `.coreai` / `.ane` (not `.mlx`)
+        let externalCoreAI = sandbox.rootURL.appendingPathComponent("external_cohere_ane", isDirectory: true)
+        try fm.createDirectory(
+            at: externalCoreAI.appendingPathComponent("cohere_encoder.mlmodelc", isDirectory: true),
+            withIntermediateDirectories: true
+        )
+        try #"{"metadata_version":"0.2","kind":"speech_recognizer","config":{"architecture":"cohere_asr_v2"}}"#.write(
+            to: externalCoreAI.appendingPathComponent("metadata.json"), atomically: true, encoding: .utf8
+        )
+        try fm.createSymbolicLink(
+            at: sandbox.modelsDir.appendingPathComponent("audio/cohere-transcribe-ane"),
+            withDestinationURL: externalCoreAI
+        )
+
         // 3. Mistral checkpoint with `params.json`, `model-mtp.safetensors`, and `model-vision.safetensors`
         let mistralDir = sandbox.modelsDir.appendingPathComponent("mistral/NemoChonk", isDirectory: true)
         try fm.createDirectory(at: mistralDir, withIntermediateDirectories: true)
@@ -534,9 +548,16 @@ struct SamplerAndTemplateTests {
         let ids = discovered.map(\.modelID)
         #expect(ids.contains("Inkling-2-Mini"))
         #expect(ids.contains("NemoChonk"))
+        #expect(ids.contains("cohere-transcribe-ane"))
         #expect(!ids.contains("nemotron-asr"))
         #expect(!ids.contains("parakeet-tdt"))
         #expect(!ids.contains("cohere-asr"))
+
+        let coreaiASR = try #require(discovered.first(where: { $0.modelID == "cohere-transcribe-ane" }))
+        #expect(coreaiASR.provider == .coreai)
+        #expect(coreaiASR.computePlacement.value == .ane)
+        #expect(coreaiASR.isSpeechRecognizer == true)
+        #expect(coreaiASR.contextSize.value == 448)
 
         let inkling = try #require(discovered.first(where: { $0.modelID == "Inkling-2-Mini" }))
         let inklingSidecar = try #require(HeylookConfig.loadSidecar(in: URL(fileURLWithPath: inkling.modelPath)))

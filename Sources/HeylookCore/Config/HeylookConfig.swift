@@ -1947,23 +1947,44 @@ public struct HeylookConfig: Codable, Sendable, Equatable {
                         || aliasLower.contains("-mtp-")
                         || aliasLower.contains("-dspark-")
                     if !isDrafterAlias {
+                        let rootItems = (try? fm.contentsOfDirectory(
+                            at: expandedRoot,
+                            includingPropertiesForKeys: nil,
+                            options: [.skipsHiddenFiles]
+                        )) ?? []
+                        let primaryGGUF = firstGGUFFile(in: expandedRoot)
+                        let hasSafetensors = rootItems.contains { item in
+                            let lower = item.lastPathComponent.lowercased()
+                            return item.pathExtension.lowercased() == "safetensors"
+                                || lower == "model.safetensors.index.json"
+                                || lower == "consolidated.safetensors.index.json"
+                        }
+                        let detectedProvider: EngineProviderKind
+                        let defaultPlacement: ComputePlacement
+                        if primaryGGUF != nil {
+                            detectedProvider = .gguf
+                            defaultPlacement = .ggufSubprocess
+                        } else if hasSafetensors {
+                            detectedProvider = .mlx
+                            defaultPlacement = .mlxGPU
+                        } else {
+                            detectedProvider = .coreai
+                            defaultPlacement = .ane
+                        }
                         let configJSON = loadJSONDictionary(at: expandedRoot.appendingPathComponent("config.json"))
                         let modelTypeLower = (configJSON?["model_type"] as? String)?.lowercased() ?? ""
                         let isExcluded = modelTypeLower == "gemma4_assistant"
                             || modelTypeLower.hasSuffix("_assistant")
                             || modelTypeLower == "qwen3_tts"
                             || modelTypeLower.hasSuffix("_tts")
-                            || isStandaloneASRCheckpoint(configJSON: configJSON)
-                        let hasGGUF = firstGGUFFile(in: expandedRoot) != nil
-                        let detectedProvider: EngineProviderKind = hasGGUF ? .gguf : .mlx
-                        let defaultPlacement: ComputePlacement = hasGGUF ? .ggufSubprocess : .mlxGPU
+                            || (detectedProvider == .mlx && isStandaloneASRCheckpoint(configJSON: configJSON))
                         if !isExcluded {
                             let sidecar = loadSidecar(in: expandedRoot)
                             let desc = buildEngineDescription(
                                 for: expandedRoot,
                                 detectedProvider: detectedProvider,
                                 defaultPlacement: defaultPlacement,
-                                primaryGGUFURL: hasGGUF ? firstGGUFFile(in: expandedRoot) : nil,
+                                primaryGGUFURL: primaryGGUF,
                                 configJSON: configJSON,
                                 explicitID: sidecar?.id ?? aliasName,
                                 explicitSidecar: sidecar

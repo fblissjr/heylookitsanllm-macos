@@ -1,13 +1,15 @@
-# `heylookitsanllm-macos` — Complete `v2.0.251` Parity Execution Plan (`Waves A–E`)
+# `heylookitsanllm-macos` — Complete `v2.0.590` Parity Execution Plan (`Waves A–E`)
 
-> Authoritative engineering blueprint for completing full behavioral, engine, `/v1/*` wire, SQLite WAL store, `heylook.toml`, and 6-surface SwiftUI parity with `heylookitsanllm` (`v2.0.251`), starting from `HEAD` (`fd6a3c1`). Designed around **subtraction and upstream leverage**—deleting broken duplicate layers in favor of `mlx-swift-lm` primitives and one shared execution spine so a fresh session can execute Waves A–E cold.
+> Authoritative engineering blueprint for completing full behavioral, engine, `/v1/*` wire, SQLite WAL store, `heylook.toml`, and 6-surface SwiftUI parity with **`heylookitsanllm` (`v2.0.590`, `856d7b93`)**, re-baselined from `v2.0.251` (`fd6a3c1`) after `db813f1..4e5ec59`, `c233d3a`, `eb9cf00`, and `4d95a49`. Designed around **subtraction and upstream leverage**—deleting broken duplicate layers in favor of `mlx-swift-lm` primitives and one shared execution spine.
 
 ---
 
 ## 1. Scope Contract & Settled Owner Decisions
 
-1. **Single-Mac `heylookitsanllm` `v2.0.251` Parity Before Net-New Features (`VISION.md` Tradeoff Rule #3)**:
-   Every wire DTO, route, sampler cascade rule, KV/APC rule, GGUF subprocess behavior, multimodal embedding calculation, and 6-surface workbench interaction in `heylookitsanllm` (`v2.0.251`) must match truthfully and pass live hardware verification before net-new macOS/iOS capabilities ship.
+1. **Single-Mac `heylookitsanllm` `v2.0.590` Parity Before Net-New Features (`VISION.md` Tradeoff Rule #3)**:
+   Every wire DTO, route, sampler cascade rule, KV/APC rule, GGUF subprocess behavior, multimodal embedding calculation, and 6-surface workbench interaction in `heylookitsanllm` (`v2.0.590`) must match truthfully and pass threshold-crossing live hardware verification before net-new macOS/iOS capabilities ship.
+   - **Documented intentional Swift-native extension (`response_format`):** Python `heylookitsanllm` retired grammar-constrained `response_format` on `/v1/messages` in `v2.0.469`. `heylookitsanllm-macos` intentionally retains `MLXGuidedGeneration` (`json_object` / `json_schema`) as a native Swift capability, refusing non-disableable thinking templates with `400`.
+   - **Runtime identity:** Python decoupled `mlx-vlm` (zero `mlx_vlm` imports) and reports `engine.runtime = "mlx"`; Swift reports `engine.runtime = "mlx-swift"`. Never revert to `"mlx-vlm"`.
 2. **Park / Feature-Gate Non-Parity Additions Until Parity Is Verified Live**:
    - **ASR / Parakeet / Voice Dictation**: Gate the always-visible composer mic dictation button (`Sources/HeylookUI/Surfaces/ChatWorkbenchSurface.swift`), CLI `transcribe` advertisement (`Sources/HeylookCLI/HeylookCLI.swift`), and `/v1/audio/transcriptions` + `/v1/conversations/{id}/voice-generate` routes (`Sources/HeylookServer/Routes/AudioAndVoiceRoutes.swift`) behind opt-in `HEYLOOK_ENABLE_EXPERIMENTAL_ASR=1` (off by default).
    - **Retired `Media Finder` / `Media Corpus (mbed)` UI**: `heylookitsanllm` retired `Media Finder` in `v2.0.243`. Gate `Media Corpus (mbed)` mode, permanent left-sidebar corpus indexing controls, permanent 350pt right Artifact Inspector, and duplicate bottom Eval drawer (`Sources/HeylookUI/Surfaces/EmbeddingsStudioSurface.swift`, `Sources/HeylookUI/Controllers/EmbeddingsStudioController.swift`) behind opt-in `HEYLOOK_ENABLE_EXPERIMENTAL_CORPUS=1` so `⌘4` Embeddings defaults cleanly to the three parity tools (**Compare**, **Token Inspector**, **Embedding Lab**).
@@ -29,13 +31,13 @@
 
 | Bespoke / Duplicate Layer Being Deleted | Why It Exists / Fails at `fd6a3c1` | Upstream / Unified Replacement (Net Code Reduction) | Wave |
 | :--- | :--- | :--- | :---: |
-| `VisionFeatureCache` + `CachedVisionImage` (`MLXRuntimeSupport.swift:69–152`) & `resizeCIImageIfNeeded` (`28px` fallback in `MLXSwiftProvider.swift:897–904`) | Caches lazy `CIImage` recipes instead of ViT features; double-resizes images with wrong `28px` grid guess (~100 LOC) | Replace with an 8-line `(SHA-256, imageMaxTokens)` `mediaSalt` helper so multi-branch APC avoids re-running ViT, let `UserInputProcessor` resize once, and encode text-only turns directly via `tokenizer.encode` | **B.5** |
+| `VisionFeatureCache` double-resize (`28px` fallback in `MLXSwiftProvider.swift`) | `192 GB`-scaled `4 GiB` cache is valid, but premature `28px` resizing duplicates work | Keep `VisionFeatureCache` (`64` entries / `4 GiB` on `>= 64 GiB` working set) and ensure single-pass resize (`48px` Gemma 4 / processor geometry) | **B.5** |
 | `HeylookStagedRotatingKVCache` (`MLXRuntimeSupport.swift:504–550`) | Grows rotating ring past `maxSize` (`maxSize + 3`) vs `maxSize` attention mask, crashing Gemma 4 SWA at `512`/`1024` (~50 LOC) | Delete custom wrapper; clone `RotatingKVCache.copy()` for speculation verify and replay retained prefix or adopt verified clone on accept | **B.2** |
-| Custom `response_format` stub & missing spec gates | Validates JSON schema then emits unconstrained prose (`MLXSwiftProvider.swift:363–382`) | Link upstream `MLXGuidedGeneration` (`XGrammarBridge` via `GenerationComponents.appendingLogitProcessor`) already in `mlx-swift-lm` | **A.1, B.4** |
-| Bespoke `EmbeddingGemma2`-only loader assumption | Hardcoded to `MLXVLM.EmbeddingGemma2Embedding`; fails on other MLX embedding checkpoints | Link upstream `MLXEmbedders` (`EmbedderModelContainer` / `ModelFactory`) alongside `EmbeddingGemma2` | **A.1, B.8** |
+| Custom `response_format` stub & missing spec gates | *(Landed in `eb9cf00`/`4d95a49`)* `MLXGuidedGeneration` wired with `NSLock` + non-disableable thinking `400` refusal | Retain as intentional Swift-native capability; add `logit_bias` & `generated_only` penalties via unified processor factory | **B.4** |
+| Bespoke `EmbeddingGemma2`-only loader assumption | Hardcoded to `MLXVLM.EmbeddingGemma2Embedding`; fails on other MLX embedding checkpoints | Link upstream `MLXEmbedders` (`EmbedderModelContainer` / `ModelFactory`) alongside `EmbeddingGemma2` | **B.8** |
 | Custom processor wiring missing from speculative iterators | `MTPSpeculativeTokenIterator` & `SpeculativeTokenIterator` omit `thinkingProc`; penalties contaminate prompt tokens | Thread one unified `GenerationComponents` factory (`ThinkingControlLogitProcessor` + `generated_only` penalty processor + `MLXGuidedGeneration` + `logit_bias`) across all iterators | **B.4** |
-| Hand-rolled `ANECoreMLRuntime.computeAudioLogMel` (`0.97` pre-emphasis / squared power / no pad) & `prepareImagePixels` stretch (`ModelComputeOptions.swift:549–708`) | ~200 LOC of broken DSP and aspect-destroying `CGContext` draws | Delete bespoke math/resize code; delegate directly to upstream `MLXVLM.EmbeddingGemma2AudioProcessor` & `EmbeddingGemma2ImageProcessor`, and inspect `MLModel.modelDescription` for valid `TextANE` input shapes instead of hardcoding 5 failing buckets | **B.8** |
-| Cold model loading inside `planImages` & duplicate GGUF lookups | Loads multi-GB checkpoints on `/image-plan`, hardcodes `thinHeadroomGB = 16.0`, duplicates `resolveLlamaServerBinary`, re-parses `llama-server` output via `ReasoningParser` | Enforce resident-only `409`, share `RAMFitCalculator.thinHeadroomGB` (`24.0`) + `SubprocessSupport` binary finder, and trust `llama-server` split channels | **B.5, B.7** |
+| Hand-rolled `ANECoreMLRuntime.computeAudioLogMel` & `prepareImagePixels` | *(Fixed in `def0f35..4e5ec59`)* Audio log-mel matches `Gemma4AudioFeatureExtractor` `< 1e-4` w/ SSCP pad, multi-fn `TextANE`, and `16:9`/`9:16` `VisionANE` buckets | Keep verified ANE DSP/towers; focus **B.8** on `GGUFEmbeddingEngine` (`stderr`/batch/dims/lifecycle), `MLXEmbedders`, and `768d` video pooling | **B.8** |
+| Duplicate GGUF lookups & `llama-server` output re-parsing | Hardcodes `thinHeadroomGB = 16.0`, duplicates `resolveLlamaServerBinary`, re-parses `llama-server` output via `ReasoningParser` | Share `RAMFitCalculator.thinHeadroomGB` (`24.0`) + `SubprocessSupport` binary finder, trust `llama-server` split channels, and serve static unloaded `/image-plan` estimates (`v2.0.586`–`v2.0.587`) | **B.5, B.7** |
 | Shadow UI execution & fake startup DB seeding (`NotebookAndPresetsController:707–757`, `EmbeddingsStudioController:691–774, 2262`) | ~230 LOC bypassing `WorkbenchService`, breaking MLX `stop_sequences`, thrashing `llama-server` subprocesses, and seeding fake `doc-*.swift` rows into user `VectorStore` | Delete shadow paths and `seedSampleCorpusIfNeeded`; route all Notebook & Embeddings execution through `WorkbenchBackend` (`WorkbenchService`) | **D.5, D.6** |
 | Ad-hoc TOML string serializers (`HeylookConfig.toTOML`, `removeExplicitModelBlock`, `applyQuickContextSize` catch) | ~150 LOC wiping `#` comments, `[settings]`, `[models.config]` sub-tables, and read-only mode | Delete ad-hoc writers; route all config mutations exclusively through comment-preserving `TOMLCodec` | **C.7, D.7** |
 
@@ -67,31 +69,19 @@ flowchart LR
 
 ---
 
-## 4. Wave A — Native MLX/Metal Build, Package Seam & Scope Gates (`15–20m`)
+## 4. Wave A — Native MLX/Metal Build, Package Seam & Scope Gates *(Mostly Complete)*
 
-### A.1 Package Defaults, Upstream Products & Pins (`Package.swift`)
-- **Problem**:
-  - `Package.swift:9–14` evaluates `enableNativeMLX = false` outside Xcode IDE unless `HEYLOOK_ENABLE_NATIVE_MLX=1` is exported, compiling out `MLX` / `MLXLMCommon` / `MLXVLM` / `Transformers` on standard `swift build` / `swift test` / `swift run heylook-cli`.
-  - `Package.swift:30–31` uses floating `branch: "main"` on `mlx-swift-lm`.
-  - Upstream `MLXGuidedGeneration` and `MLXEmbedders` libraries already inside `mlx-swift-lm` are not linked into `HeylookEngines` / `HeylookEmbeddings`.
-- **Fix**:
-  1. Default `enableNativeMLX` to `true` unless `HEYLOOK_DISABLE_NATIVE_MLX == "1"` or `HEYLOOK_ENABLE_NATIVE_MLX == "0"` is set (retaining opt-out for Metal-free sandboxed offline contract checks).
-  2. Link `.product(name: "MLXGuidedGeneration", package: "mlx-swift-lm")` into `HeylookEngines` and `.product(name: "MLXEmbedders", package: "mlx-swift-lm")` into `HeylookEmbeddings`.
-  3. Pin `mlx-swift-lm` to an exact verified commit `revision:` in `Package.swift`, and keep `enableCoreAI = enableAll || env["HEYLOOK_ENABLE_COREAI"] == "1"`.
+### A.1 Package Defaults, Upstream Products & Source Tracking (`Package.swift`) — *DONE (`c233d3a`, `eb9cf00`)*
+- `enableNativeMLX = true` and `useLatestSource = true` (`HEYLOOK_LATEST_SOURCE=1`) are enabled by default, tracking upstream `main` of `mlx-swift`, `mlx-swift-lm` (incl. `MLXGuidedGeneration`; unused `MLXEmbedders` unlinked until `B.8`), and `swift-transformers`, with `--pinned` fallback pins retained for bisecting and `Package.resolved` backup/restore.
 
-### A.2 Portable CLI Metal Staging & Native Metal Test Runner (`scripts/build_native.sh`)
-- **Problem**:
-  - `mlx-swift/Package.swift:319` excludes `mlx/mlx/backend/metal/kernels` from SwiftPM C++ builds, so `HEYLOOK_ENABLE_NATIVE_MLX=1 swift run` aborts at runtime with `Failed to load the default metallib.`.
-  - `scripts/build_native.sh:127–131` stages `mlx-swift_Cmlx.bundle` inside `HeylookWorkbench.app`, **but executes `heylook-cli` directly inside `DerivedData`** (`L174`), leaving CLI distribution non-portable.
-- **Fix**:
-  1. Add `assemble_cli_bundle()` in `scripts/build_native.sh` staging `.build/native/bin/heylook-cli` alongside `mlx-swift_Cmlx.bundle` (`default.metallib` + resource symlinks) so CLI runs cleanly outside `DerivedData`.
-  2. Ensure `./scripts/build_native.sh test` runs `HeylookTests` via `xcodebuild test` with compiled Metal shaders so `#if canImport(MLX)` tests actually execute.
-  3. Add an explicit preflight check for colocated `mlx.metallib` / `mlx-swift_Cmlx.bundle` before initializing MLX so un-built CLI binaries raise a clean actionable diagnostic instead of crashing inside C++ `std::runtime_error`.
+### A.2 Portable CLI Metal Staging & Native Metal Test Runner (`scripts/build_native.sh`) — *DONE (`c233d3a`, `4d95a49`)*
+- `./scripts/build_native.sh install` builds Release `heylook-cli` + `HeylookWorkbench.app` + `default.metallib`, signs with `Apple Development`, and installs `~/.heylook/bin/heylook-cli`, `<HOME>/Applications/HeylookWorkbench.app`, and `heylook-build.json`. `./scripts/build_native.sh --no-pull test` runs `#if canImport(MLX)` tests (`46/46` passing).
 
-### A.3 Truthful `heylook-cli doctor` (`Sources/HeylookCLI/HeylookCLI.swift:79–116`)
-- Derive provider availability at compile + runtime via `#if canImport(MLXLMCommon)` / `#if canImport(CoreAILanguageModels)`, report whether `default.metallib` (`mlx-swift_Cmlx.bundle`) was found, check `llama-server` binary discovery (`PATH` or user `.heylook/llama.cpp/build/bin/llama-server`), and hide `transcribe` / CoreAI lines unless their parity-deferral flags are enabled.
+### A.3 Workstation Discovery, Sidecars & Bundled Starter Presets — *DONE (`4d95a49`)*
+- `HeylookConfig.loadDefault()` falls back to `home.appendingPathComponent("Storage/llms")` when no config file exists; `discoverModels` follows directory symlinks (preserving alias names like `Inkling-2-Mini` and classifying symlinked CoreAI `speech_recognizer` bundles truthfully as `.coreai`/`.ane`), filters standalone MLX ASR/TTS/diffusion checkpoints, parses Mistral `params.json` + `model-mtp.safetensors` + `model-vision.safetensors`, and round-trips `draft_block_size` & `kv_bits`.
+- `BundledStarterPresets` ships all `12` settings-only starter presets matching `heylookitsanllm/src/heylook_llm/data/presets/*.md`, seeded idempotently on fresh default stores while keeping isolated test stores unseeded.
 
-### A.4 Post-Parity Feature Gates & Clean Protocol Seam (`FeatureFlags.swift`)
+### A.4 Post-Parity Feature Gates & Clean Protocol Seam (`FeatureFlags.swift`) — *REMAINING*
 - Create `Sources/HeylookCore/Config/FeatureFlags.swift`:
   - `experimentalASR`: `HEYLOOK_ENABLE_EXPERIMENTAL_ASR == "1"` (default `false`). Gates composer mic button (`ChatWorkbenchSurface.swift:1694`), audio routes (`AudioAndVoiceRoutes.swift`), and CLI `transcribe` advertisement.
   - `experimentalCorpus`: `HEYLOOK_ENABLE_EXPERIMENTAL_CORPUS == "1"` (default `false`). Gates `Media Corpus (mbed)` tab, corpus sidebar controls, permanent 350pt right Artifact Inspector, and duplicate bottom Eval drawer (`EmbeddingsStudioSurface.swift`, `EmbeddingsStudioController.swift`).
@@ -144,12 +134,12 @@ flowchart LR
      - Inject the caller's `RequestRegistry` instead of `RequestRegistry.shared`.
      - Preserve incoming logits rank (`[1, vocab]` vs `[1, 1, vocab]`), add `.harmonyChannel` & `.recipientChannel` closers, thread the unified processor through `.standardMTP` & `.speculative`, keep `TokenIterator`'s default `kvCachePlan`, and load `eos_token_id` arrays from `generation_config.json` (`mlx.md:37`).
 
-### B.5 VLM `/image-plan` (`409` Resident Rule + `THW * patchSize`) & Text/VLM Input Cleanup *(Addendum Items #3 & #4)*
-- **Files**: `Sources/HeylookEngines/Providers/MLXSwiftProvider.swift` (`L262–298, 895–936`), `Sources/HeylookEngines/Providers/GGUFSubprocessProvider.swift` (`L960–1015`), `Sources/HeylookEngines/Providers/MLXRuntimeSupport.swift` (`L27–152`).
-- **Fix**:
-  1. **Enforce Resident-Only `409 model_not_loaded` *(Addendum #3)***: Delete `ensureContainerLoaded()` from `MLXSwiftProvider.planImages` (`L264`) and `ensureSubprocessRunning()` from `GGUFSubprocessProvider.planImages` (`L968`); cold models immediately fail with `409 model_not_loaded` (`image_plan.py:16`).
+### B.5 VLM `/image-plan` Static Estimates (`v2.0.586`–`v2.0.587`) & Single-Pass VLM Inputs
+- **Files**: `Sources/HeylookEngines/Providers/MLXSwiftProvider.swift`, `Sources/HeylookEngines/Providers/GGUFSubprocessProvider.swift`, `Sources/HeylookEngines/Providers/MLXRuntimeSupport.swift`.
+- **Re-baselined Fix (`v2.0.586`–`v2.0.587`)**:
+  1. **Static Unloaded `/image-plan` + Per-Image `budgets` / `max_tokens`**: Python `v2.0.586`–`v2.0.587` serves **static geometry estimates on unloaded models** (no cold `409`) derived from `processor_config.json` / `vision_config` + `model.heylook.toml` `image_max_tokens`, including Gemma 4 stepped soft-token tiers `[70, 140, 280, 560, 1120]` without framing-token backoff. Use the live processor when loaded and return static geometry estimates when unloaded.
   2. **Multiply `THW` Patch Grid by `patchSize`**: In `MLXSwiftProvider.planImages`, use `buildOverriddenVLMProcessor` (`image_max_tokens`) and read `vision_config.patch_size` (`14` / `16` via checkpoint config / specialization) so `target` emits `[frame.w * patchSize, frame.h * patchSize]` pixels instead of `14x`-shrunk grid counts; pass `"add_generation_prompt": false` in `GGUFSubprocessProvider.queryGGUFInputTokenCount`.
-  3. **Delete Fake `VisionFeatureCache` & Fix `PreRenderedVLMTokenizerProxy` *(Addendum #4)***: Delete `CachedVisionImage` / `VisionFeatureCache` and the premature `28px` `CIImage` double-resize (`MLXSwiftProvider.swift:897–904`), keeping only a tiny `(SHA-256, imageMaxTokens)` `mediaSalt` helper for APC while letting upstream `UserInputProcessor` resize images once. Encode text-only turns directly via `context.tokenizer.encode` and make `PreRenderedVLMTokenizerProxy` intercept pre-rendered text cleanly so `UserInputProcessor` implementations never double-template or hoist images when calling `encode(text:)` directly.
+  3. **Keep `192 GB`-Scaled `VisionFeatureCache`, Eliminate Double-Resize**: Keep `VisionFeatureCache` (`64` entries / `4 GiB` ceiling at `>= 64 GiB` working set, `NSLock`-guarded) while removing any redundant `28px` double-resize and hardening `PreRenderedVLMTokenizerProxy` `encode` so `UserInputProcessor` implementations never double-template or hoist images.
 
 ### B.6 Runtime Config Wiring, Metal Cache Limit & Idle Unload Reaper
 - **Files**: `Sources/HeylookEngines/ComputeScheduler.swift`, `Sources/HeylookEngines/Providers/MLXSwiftProvider.swift`, `Sources/HeylookEngines/Providers/GGUFSubprocessProvider.swift`, `Sources/HeylookEngines/Specialization/ModelSpecialization.swift:297`, `Sources/HeylookCore/Config/HeylookConfig.swift`.
@@ -167,12 +157,12 @@ flowchart LR
   3. Never re-parse `llama-server` `content` through `ReasoningParser` (`gguf.md:14`), strip whitespace-only echoed `reasoning_content` tail chunks after closed-thought continuation, and fix `StreamingPipeline.swift` (`L662, 703`) to count actual emitted tokens rather than SSE chunks.
   4. Parse `llama-server` `server_prompt_cache` slot logs (`v2.0.249` `llama_cache_witness.py`), discover sibling `<stem>-mtp` drafters (`v2.0.245`) with single-retry auto-drop fallback, unify `llama-server` lookup into `SubprocessSupport`, isolate subprocess groups (`setpgid` + graceful `SIGTERM`), and report live `proc_pidinfo` `pti_resident_size` RSS for `systemMetrics()`.
 
-### B.8 Multimodal & GGUF Embeddings Repair *(Addendum Items #1 & #2)*
-- **Files**: `Sources/HeylookEmbeddings/Engine/GGUFEmbeddingEngine.swift`, `Sources/HeylookEmbeddings/Engine/ModelComputeOptions.swift`, `Sources/HeylookEmbeddings/Engine/NativeMLXEmbeddingGemma2.swift`, `Sources/HeylookEmbeddings/Store/VectorStore.swift`.
-- **Fix *(Addendum #1 & #2)***:
-  1. **Delete Hand-Rolled Audio DSP & Stretched Image Code *(Addendum #1)***: Remove ~200 LOC of broken `ANECoreMLRuntime.computeAudioLogMel` (`0.97` pre-emphasis, squared power, missing 200-sample semicausal padding) and `prepareImagePixels` rectangle-stretching in `ModelComputeOptions.swift`; reuse upstream `MLXVLM.EmbeddingGemma2AudioProcessor` (`preemphasis == 0.0`, STFT magnitude `|X|`, semicausal pad, `log(mel + 1e-5)`) and aspect-preserving `48px` grid preprocessing (`EmbeddingGemma2ImageProcessor`), and inspect compiled `TextANE.mlmodelc` `MLModelDescription` input constraints dynamically rather than hardcoding failing `[64, 320, 512, 768, 1024]` buckets against `(1, 512, 513)` exports.
-  2. **Batched GGUF `/embeddings`, Non-Blocking `stderr`, Lifecycle & Arbitrary Dims *(Addendum #2)***: Drain `GGUFEmbeddingEngine` `stderrPipe` via `readabilityHandler`, register in `SubprocessLifecycleRegistry` (stopping on `unloadModel` & LRU eviction), send one batched POST to `llama-server` `/embeddings` (`{"content": texts}`), and support checkpoint-derived `nativeDimensions` (`384d`–`4096d`) across `GGUFEmbeddingEngine` & `VectorStore.swift:42–60`.
-  3. **Support General MLX Embedders (`MLXEmbedders`) & Pool Before Matryoshka *(Addendum #2)***: Add `MLXEmbedders` fallback loader for non-`EmbeddingGemma2` MLX embedding checkpoints; chunk pure-GPU MLX text batches by length; pool full `768d` video window embeddings *before* Matryoshka truncation + L2 norm (`NativeMLXEmbeddingGemma2.swift:1395–1412`); and preserve single-window video `(startSeconds, endSeconds)` in `VectorStore.swift:761`.
+### B.8 Multimodal & GGUF Embeddings Repair *(Narrowed — ANE DSP/Buckets Already Landed)*
+- **Files**: `Sources/HeylookEmbeddings/Engine/GGUFEmbeddingEngine.swift`, `Sources/HeylookEmbeddings/Engine/NativeMLXEmbeddingGemma2.swift`, `Sources/HeylookEmbeddings/Store/VectorStore.swift`.
+- **Already Done (`db813f1..4e5ec59`)**: `ANECoreMLRuntime.computeAudioLogMel` (`< 1e-4` `Gemma4AudioFeatureExtractor` parity, SSCP padding, streaming WAV, NaN/Inf guards), multi-function `TextANE` routing, `16:9`/`9:16` `VisionANE` buckets, `vision_tokens`, sliding `audio_windows` (`windows.stride`/`max_windows`), exact BPE tokenizer, and `prompt_name` ordering.
+- **Remaining Fix**:
+  1. **Batched GGUF `/embeddings`, Non-Blocking `stderr`, Lifecycle & Arbitrary Dims**: Drain `GGUFEmbeddingEngine` `stderrPipe` via `readabilityHandler`, register in `SubprocessLifecycleRegistry` (stopping on `unloadModel` & LRU eviction), send one batched POST to `llama-server` `/embeddings` (`{"content": texts}`), and support checkpoint-derived `nativeDimensions` (`384d`–`4096d`) across `GGUFEmbeddingEngine` & `VectorStore.swift:42–60`.
+  2. **Support General MLX Embedders (`MLXEmbedders`) & Pool Before Matryoshka**: Link `MLXEmbedders` fallback loader for non-`EmbeddingGemma2` MLX embedding checkpoints; chunk pure-GPU MLX text batches by length; pool full `768d` video window embeddings *before* Matryoshka truncation + L2 norm (`NativeMLXEmbeddingGemma2.swift:1395–1412`); and preserve single-window video `(startSeconds, endSeconds)` in `VectorStore.swift:761`.
 
 ---
 
@@ -192,19 +182,21 @@ flowchart LR
 ### C.3 `POST /v1/conversations/{id}/prompt` Parity
 - Match request `edits` (`[{message_id?, content?: str | blocks, thinking?: str | null}]`) without wiping `contentBlocks`; return `{prompt, model_id, provider, mode, continuation, dropped_media, unrendered_media: {images, audio}, char_count, markers}`; set `continuation: true` on `user` anchors in `continue` mode; pass GGUF `reasoning_content` + media `parts` to `llama-server /apply-template` without silent CPU fallback on unloaded models.
 
-### C.4 `EngineContract` & Admin Endpoints Parity
-- `EngineContract.swift`: Emit `engine.embedding.limits` `{items: 16, blocks_per_item: 32, text_chars: 131072, media_bytes: {image, audio, video}, request_media_bytes}`, `engine.runtime.value = "mlx-vlm"`, `null` `engine.thinking` when template-less, 7-key `engine.cache`, `null` `engine.decoding.request_fields` on non-diffusion models, and GGUF `flash_attn.auto = "on"`.
+### C.4 `EngineContract` & Admin Endpoints Parity (`v2.0.590`)
+- `EngineContract.swift`: Emit `engine.embedding.limits` `{items: 16, blocks_per_item: 32, text_chars: 131072, media_bytes: {image, audio, video}, request_media_bytes}`, keep `engine.runtime` truthful (`"mlx-swift"` in Swift; Python decoupled `mlx-vlm` to `"mlx"`), `null` `engine.thinking` when template-less, 7-key `engine.cache`, `null` `engine.decoding.request_fields` on non-diffusion models, GGUF `flash_attn.auto = "on"`, and truthful `kv_bits_skipped` observed reporting (`value: null` + reason, `v2.0.590`).
 - `/v1/admin/models/{id}/chat-template`: `"heylook_override"` source enum, `override_path`, `notes`, canonical `sources[]`, and `_PROBE_SHAPES` validation.
 - `/v1/admin/models/{id}/fit`: `422` on missing/empty weight paths, `JSONValue` `config_overrides`, explicit `null` serialization.
 - `/v1/admin/models/{id}/reload`: `400` on MLX `ctx_size` edits; return `{status: "loaded", model_id, memory_mb, warmed}`.
 - `PUT /v1/admin/config`: Support `"memory_only"` persistence when `HEYLOOK_READONLY_MODEL_CONFIG=1` and handle `{"mlx_cache_limit_gb": null}` via `ComputeScheduler` (`RuntimeConfigurationApplying`).
 - `GET /v1/performance/profile/{range}` (`SQLiteStore.swift:2132–2288`): Include `resource_timeline` buckets and record stateless `/v1/messages` timings.
+- Align `v2.0.590` cascade & presets: template-derived `is_off_depth` request-over-preset override, `thinking.prefix` & `thinking_loop_guard`, and composable 4-channel presets (`text`/`media`/`params`/`tags` + `/v1/presets/{sync,resolve}`).
 
-### C.5 Messages, SSE, Saga & Explicit `null` Serialization
+### C.5 Messages, SSE, Saga, OOM `503` & Explicit `null` Serialization
 - Echo `X-Request-ID` header on `POST /v1/messages` and `POST /v1/embeddings`; register `requestID` before model preload.
 - Apply `StripSpecials` on `/v1/messages`; detect open-thought prefill `startsInThinking`; enforce `422` on retired wire fields (`enable_thinking`, `max_new_tokens`, `logprobs`, `preset`); stop inventing wall-clock `generation_tps` when absent (`TelemetryBuilder.swift:29`).
+- Map Metal OOM errors to HTTP `503` pre-stream and SSE `"overloaded_error"` mid-stream (`v2.0.590`).
 - Set SSE `stop_reason: "max_tokens"` on aborted streams (`SSEStreamWriter.swift:419`) and `heylook_saved.end_reason` strictly to `"complete" | "aborted" | "error"` (`ConversationOrchestrator.swift:646–650`).
-- Acquire `tryAcquireConversationLock` *before* `getConversationDetail` (`ConversationOrchestrator.swift:311–474`); start empty conversations at position `0`; serialize explicit `null` keys on wire DTOs; add SSRF scheme/host validation on `WorkbenchService.embed` remote image/audio URIs (`L1240`).
+- Acquire `tryAcquireConversationLock` *before* `getConversationDetail` (`ConversationOrchestrator.swift:311–474`); start empty conversations at position `0`; serialize explicit `null` keys on wire DTOs. *(SSRF scheme/host validation, IPv6 `[::1]` pinning, DNS rebinding guards, and `Int.max` Content-Length/chunked overflow protection already landed in `54208b8..4e5ec59`.)*
 
 ### C.6 `SQLiteStore` Fixes (`SQLiteStore.swift:1050, 1290–1340`)
 - Clear `content_blocks_json` (`NULL`) explicitly when message edits remove all images (`COALESCE` bypass on explicit clear), and preserve `message_stats` inside `cloneConversationWithMessages`.
@@ -212,8 +204,8 @@ flowchart LR
 ### C.7 Single-Source `TOMLCodec` Config & Multi-GGUF Isolation (`HeylookConfig.swift`, `TOMLCodec.swift`)
 - Unify `loadDefault()` & `activeConfigURL()`, delete ad-hoc TOML writers/splicers so 100% of saves and removals (including nested `[models.config]`) route through comment-preserving `TOMLCodec`, honor `[scan] scan_interval_seconds = 0`, and support per-file `<stem>.heylook.toml` / `<stem>.chat_template.heylook.jinja` + exact `.gguf` weight path resolution in multi-GGUF directories (`L2676`).
 
-### C.8 Static Web v3 Frontend Hosting & IPv6 Transport
-- Auto-discover `HEYLOOK_FRONTEND_DIR` (or configured frontend folder) and serve `/`, `icon.svg`, `apple-touch-icon.png`, `/favicon.ico` (`-> icon.svg`), and `/js/*`, `/css/*` with `Cache-Control: no-cache` (`StaticFrontendRoutes.swift`), emit `HEAD` `Content-Length` (`HTTPConnectionHandler.swift:464`), and permit IPv6 `[::1]` `Host` headers (`HeylookHTTPServer.swift:127`).
+### C.8 Static Web v4 Frontend Hosting & IPv6 Transport
+- Auto-discover `HEYLOOK_FRONTEND_DIR` (or configured frontend folder) and serve `heylookitsanllm` **Web v4 (`frontend/`)** `/`, `icon.svg`, `apple-touch-icon.png`, `/favicon.ico` (`-> icon.svg`), and `/js/*`, `/css/*` with `Cache-Control: no-cache` (`StaticFrontendRoutes.swift`), emit `HEAD` `Content-Length` (`HTTPConnectionHandler.swift:464`), and permit IPv6 `[::1]` `Host` headers (`HeylookHTTPServer.swift:127`).
 
 ---
 
@@ -259,4 +251,4 @@ flowchart LR
    - Hybrid / Speculative (`Qwen3.5` built-in MTP & `Gemma 4` past `sliding_window` `512`/`1024`).
    - GGUF (`llama-server` vision `--image-max-tokens <= n_ubatch`, `cache_witness`, live `proc_pidinfo` RSS, `/apply-template`, `KNOBS_OFF`).
    - Embeddings (`Embedding Lab` honest `<100%` shared-pool `Recall@3`, batched `/embeddings` + arbitrary dims without `stderr` hang, audio log-mel & video window timestamps).
-5. **Live Web v3 Frontend Check**: Launch `./scripts/build_native.sh cli serve 8000` with `HEYLOOK_FRONTEND_DIR` serving web v3 and verify Chat, Notebook, Presets, Embeddings, Models, and Perf with zero `404`/`405`/`422` console errors.
+5. **Live Web v4 Frontend Check**: Launch `./scripts/build_native.sh cli serve 8000` with `HEYLOOK_FRONTEND_DIR` serving `heylookitsanllm` **Web v4 (`frontend/`)** and verify Chat, Notebook, Presets, Embeddings, Models, and Perf with zero `404`/`405`/`422` console errors.
