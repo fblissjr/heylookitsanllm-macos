@@ -467,6 +467,11 @@ struct ThinkingControlLogitProcessor: LogitProcessor {
                 tokenizer.encode(text: openPrefix, addSpecialTokens: false),
                 tokenizer.encode(text: closeTag, addSpecialTokens: false)
             )
+        case .messageFrame:
+            return (
+                tokenizer.encode(text: "<|content_thinking|>", addSpecialTokens: false),
+                tokenizer.encode(text: "<|end_message|>", addSpecialTokens: false)
+            )
         case .harmonyChannel, .recipientChannel, .none:
             return ([], [])
         }

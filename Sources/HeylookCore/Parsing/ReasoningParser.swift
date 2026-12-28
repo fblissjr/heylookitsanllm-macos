@@ -25,6 +25,7 @@ public struct ReasoningParser: Sendable {
         case gemmaChannel(openPrefix: String, closeTag: String)
         case harmonyChannel
         case recipientChannel
+        case messageFrame
         case passthrough
     }
 
@@ -33,6 +34,8 @@ public struct ReasoningParser: Sendable {
         case inThinking(closeTag: String)
         case inGemmaLabel(openPrefix: String, closeTag: String)
         case inGemmaChannel(isThought: Bool, closeTag: String)
+        case inMessageFrameHeader
+        case inMessageFrameTool
         case inContent
     }
 
@@ -71,6 +74,9 @@ public struct ReasoningParser: Sendable {
         case .recipientChannel:
             self.mode = .recipientChannel
             self.state = .initial
+        case .messageFrame:
+            self.mode = .messageFrame
+            self.state = (startsInThinkingOverride == true) ? .inThinking(closeTag: "<|end_message|>") : .initial
         case .none:
             self.mode = .passthrough
             self.state = .inContent
@@ -106,6 +112,15 @@ public struct ReasoningParser: Sendable {
             buffer = ""
             state = .inContent
             return isThought ? (text: "", thinking: flushed) : (text: flushed, thinking: "")
+        case .inMessageFrameHeader:
+            buffer = ""
+            state = .inContent
+            return ("", "")
+        case .inMessageFrameTool:
+            let flushedText = buffer
+            buffer = ""
+            state = .inContent
+            return (text: flushedText, thinking: "")
         case .initial:
             let flushedText = buffer
             buffer = ""
@@ -135,6 +150,8 @@ public struct ReasoningParser: Sendable {
             return drainHarmonyChannel(flushing: flushing)
         case .recipientChannel:
             return drainRecipientChannel(flushing: flushing)
+        case .messageFrame:
+            return drainMessageFrame(flushing: flushing)
         }
     }
 
@@ -225,7 +242,7 @@ public struct ReasoningParser: Sendable {
                 buffer = ""
                 break loop
 
-            case .inGemmaLabel, .inGemmaChannel:
+            case .inGemmaLabel, .inGemmaChannel, .inMessageFrameHeader, .inMessageFrameTool:
                 state = .inContent
             }
         }
@@ -351,7 +368,7 @@ public struct ReasoningParser: Sendable {
                 }
                 break loop
 
-            case .inThinking:
+            case .inThinking, .inMessageFrameHeader, .inMessageFrameTool:
                 state = .inContent
             }
         }
@@ -455,7 +472,7 @@ public struct ReasoningParser: Sendable {
                 }
                 break loop
 
-            case .inGemmaLabel, .inGemmaChannel:
+            case .inGemmaLabel, .inGemmaChannel, .inMessageFrameHeader, .inMessageFrameTool:
                 state = .inContent
             }
         }
@@ -534,6 +551,150 @@ public struct ReasoningParser: Sendable {
                 let holdEom = Self.longestSuffixMatchingPrefix(of: eomTag, in: buffer)
                 let holdUser = Self.longestSuffixMatchingPrefix(of: "to=user<|message|>", in: buffer)
                 let holdBack = max(holdEot, max(holdEom, holdUser))
+                let emitCount = buffer.count - holdBack
+                if emitCount > 0 {
+                    let idx = buffer.index(buffer.startIndex, offsetBy: emitCount)
+                    emittedText.append(contentsOf: buffer[..<idx])
+                    buffer.removeSubrange(..<idx)
+                }
+                break loop
+
+            case .inGemmaLabel, .inGemmaChannel, .inMessageFrameHeader, .inMessageFrameTool:
+                state = .inContent
+            }
+        }
+
+        return (text: emittedText, thinking: emittedThinking)
+    }
+
+    // MARK: - 5. Message-Frame State Machine (`Inkling 2`: `<|message_model|><|content_KIND|>...<|end_message|>`)
+
+    private mutating func drainMessageFrame(flushing: Bool) -> (text: String, thinking: String) {
+        let frameOpen = "<|message_model|>"
+        let frameEnd = "<|end_message|>"
+        let thinkingTag = "<|content_thinking|>"
+        let textTag = "<|content_text|>"
+        let toolJSONTag = "<|content_invoke_tool_json|>"
+        let toolTextTag = "<|content_invoke_tool_text|>"
+        let endSamplingTag = "<|content_model_end_sampling|>"
+        let allControlMarkers = [frameOpen, thinkingTag, textTag, toolJSONTag, toolTextTag, frameEnd, endSamplingTag]
+
+        var emittedText = ""
+        var emittedThinking = ""
+
+        loop: while !buffer.isEmpty {
+            switch state {
+            case .initial, .inContent:
+                var earliest: (tag: String, range: Range<String.Index>)?
+                for tag in allControlMarkers {
+                    if let r = buffer.range(of: tag) {
+                        if earliest == nil || r.lowerBound < earliest!.range.lowerBound {
+                            earliest = (tag, r)
+                        }
+                    }
+                }
+                if let match = earliest {
+                    if match.range.lowerBound > buffer.startIndex {
+                        emittedText.append(contentsOf: buffer[..<match.range.lowerBound])
+                    }
+                    buffer.removeSubrange(buffer.startIndex..<match.range.upperBound)
+                    switch match.tag {
+                    case frameOpen:
+                        state = .inMessageFrameHeader
+                    case thinkingTag:
+                        state = reasoningEndedForced ? .inContent : .inThinking(closeTag: frameEnd)
+                    case textTag:
+                        state = .inContent
+                    case toolJSONTag, toolTextTag:
+                        emittedText.append(frameOpen)
+                        emittedText.append(match.tag)
+                        state = .inMessageFrameTool
+                    case frameEnd, endSamplingTag:
+                        state = .initial
+                    default:
+                        break
+                    }
+                    continue loop
+                }
+                if flushing {
+                    emittedText.append(buffer)
+                    buffer = ""
+                    break loop
+                }
+                var holdBack = 0
+                for tag in allControlMarkers {
+                    holdBack = max(holdBack, Self.longestSuffixMatchingPrefix(of: tag, in: buffer))
+                }
+                let emitCount = buffer.count - holdBack
+                if emitCount > 0 {
+                    let idx = buffer.index(buffer.startIndex, offsetBy: emitCount)
+                    emittedText.append(contentsOf: buffer[..<idx])
+                    buffer.removeSubrange(..<idx)
+                }
+                break loop
+
+            case .inMessageFrameHeader:
+                if let openContent = buffer.range(of: "<|content_"),
+                   let closeContent = buffer.range(of: "|>", range: openContent.upperBound..<buffer.endIndex) {
+                    let headerName = String(buffer[..<openContent.lowerBound])
+                    let kind = String(buffer[openContent.upperBound..<closeContent.lowerBound])
+                    buffer.removeSubrange(buffer.startIndex..<closeContent.upperBound)
+                    if kind == "thinking" && !reasoningEndedForced {
+                        state = .inThinking(closeTag: frameEnd)
+                    } else if kind == "invoke_tool_json" || kind == "invoke_tool_text" {
+                        emittedText.append("\(frameOpen)\(headerName)<|content_\(kind)|>")
+                        state = .inMessageFrameTool
+                    } else {
+                        state = .inContent
+                    }
+                    continue loop
+                }
+                if let endRange = buffer.range(of: endSamplingTag) {
+                    buffer.removeSubrange(buffer.startIndex..<endRange.upperBound)
+                    state = .initial
+                    continue loop
+                }
+                if flushing || buffer.count > 96 {
+                    buffer = ""
+                    state = .inContent
+                    continue loop
+                }
+                break loop
+
+            case .inThinking(let closeTag):
+                if let range = buffer.range(of: closeTag) {
+                    emittedThinking.append(contentsOf: buffer[..<range.lowerBound])
+                    buffer.removeSubrange(buffer.startIndex..<range.upperBound)
+                    state = .initial
+                    continue loop
+                }
+                if flushing {
+                    emittedThinking.append(buffer)
+                    buffer = ""
+                    break loop
+                }
+                let holdBack = Self.longestSuffixMatchingPrefix(of: closeTag, in: buffer)
+                let emitCount = buffer.count - holdBack
+                if emitCount > 0 {
+                    let idx = buffer.index(buffer.startIndex, offsetBy: emitCount)
+                    emittedThinking.append(contentsOf: buffer[..<idx])
+                    buffer.removeSubrange(..<idx)
+                }
+                break loop
+
+            case .inMessageFrameTool:
+                if let range = buffer.range(of: frameEnd) {
+                    emittedText.append(contentsOf: buffer[..<range.upperBound])
+                    buffer.removeSubrange(buffer.startIndex..<range.upperBound)
+                    state = .initial
+                    continue loop
+                }
+                if flushing {
+                    emittedText.append(buffer)
+                    buffer = ""
+                    break loop
+                }
+                let holdBack = Self.longestSuffixMatchingPrefix(of: frameEnd, in: buffer)
                 let emitCount = buffer.count - holdBack
                 if emitCount > 0 {
                     let idx = buffer.index(buffer.startIndex, offsetBy: emitCount)

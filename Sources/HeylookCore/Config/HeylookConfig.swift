@@ -890,8 +890,9 @@ public struct HeylookConfig: Codable, Sendable, Equatable {
                 }
             }
         } else if provider == .mlx {
-            // Check for built-in Mistral `model-mtp.safetensors` or MLX index-declared MTP weights
-            if fm.fileExists(atPath: candidateDir.appendingPathComponent("model-mtp.safetensors").path) {
+            // Check for built-in Mistral `model-mtp.safetensors`, Inkling `mtp.safetensors`, or index/config-declared MTP weights
+            if fm.fileExists(atPath: candidateDir.appendingPathComponent("model-mtp.safetensors").path)
+                || fm.fileExists(atPath: candidateDir.appendingPathComponent("mtp.safetensors").path) {
                 return (candidateDir.standardizedFileURL.path, "draft-mtp")
             }
             let indexURL = candidateDir.appendingPathComponent("model.safetensors.index.json")
@@ -908,6 +909,13 @@ public struct HeylookConfig: Codable, Sendable, Equatable {
             }
 
             let targetConfig = loadJSONDictionary(at: candidateDir.appendingPathComponent("config.json"))
+            let textCfg = targetConfig?["text_config"] as? [String: Any]
+            if targetConfig?["mtp_config"] != nil
+                || ((targetConfig?["mtp_num_hidden_layers"] as? NSNumber)?.intValue ?? 0) > 0
+                || ((textCfg?["mtp_num_hidden_layers"] as? NSNumber)?.intValue ?? 0) > 0
+                || ((targetConfig?["num_nextn_predict_layers"] as? NSNumber)?.intValue ?? 0) > 0 {
+                return (candidateDir.standardizedFileURL.path, "draft-mtp")
+            }
             let targetHiddenSize = extractTargetHiddenSize(from: targetConfig)
 
             let parentDir = candidateDir.deletingLastPathComponent()
@@ -1710,6 +1718,11 @@ public struct HeylookConfig: Codable, Sendable, Equatable {
                 context[depthVar] = .string(depth)
             }
             context["reasoning_effort"] = .string(depth)
+        } else if !thinkingEnabled, let offDepth = templateInfo.thinkingControls.depthOffValues.first {
+            if let depthVar = templateInfo.thinkingControls.depthVariable {
+                context[depthVar] = .string(offDepth)
+            }
+            context["reasoning_effort"] = .string(offDepth)
         }
 
         var rendered = try HeylookJinjaRenderer.render(template: effectiveTemplate, context: context)
@@ -2401,15 +2414,24 @@ public struct HeylookConfig: Codable, Sendable, Equatable {
         } else {
             nil
         }
-        let ctxValue = sidecar?.ctxSize
-            ?? embeddingMaxSeq
-            ?? (configJSON?["max_position_embeddings"] as? Int)
-            ?? ((configJSON?["text_config"] as? [String: Any])?["max_position_embeddings"] as? Int)
-            ?? (paramsJSON?["max_position_embeddings"] as? Int)
-            ?? (paramsJSON?["max_seq_len"] as? Int)
-            ?? coreAIMaxCtx
-            ?? ggufHeader?.contextLength
-            ?? (isSpeechBundle ? 448 : 8192)
+        func validCtx(_ raw: Any?) -> Int? {
+            guard let n = (raw as? NSNumber)?.intValue, n > 0, n <= 16_777_216 else { return nil }
+            return n
+        }
+        let textConfigDict = configJSON?["text_config"] as? [String: Any]
+        let ctxCandidates: [Int?] = [
+            sidecar?.ctxSize,
+            embeddingMaxSeq,
+            validCtx(configJSON?["max_position_embeddings"]),
+            validCtx(textConfigDict?["max_position_embeddings"]),
+            validCtx(textConfigDict?["model_max_length"]),
+            validCtx(configJSON?["model_max_length"]),
+            validCtx(paramsJSON?["max_position_embeddings"]),
+            validCtx(paramsJSON?["max_seq_len"]),
+            coreAIMaxCtx,
+            ggufHeader?.contextLength,
+        ]
+        let ctxValue = ctxCandidates.compactMap { $0 }.first ?? (isSpeechBundle ? 448 : 8192)
 
         let templateInfo = ModelTemplateInfo.inspect(
             modelDirectory: candidateDir,

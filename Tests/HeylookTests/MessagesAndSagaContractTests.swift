@@ -244,6 +244,25 @@ struct MessagesAndSagaContractTests {
         #expect(rOut.thinking + rTail.thinking == "private thought")
         #expect(cleanRecipient == "public reply")
 
+        // 5th protocol: Inkling 2 message_frame (split across chunk boundaries + tool frame passthrough)
+        let mfInfo = ModelTemplateInfo.analyze(
+            templateText: "{{ '<|message_model|><|content_thinking|>t<|end_message|>' }}",
+            specialTokens: ["<|message_model|>", "<|content_thinking|>", "<|content_text|>", "<|end_message|>"]
+        )
+        #expect(mfInfo.reasoningFormat == .messageFrame)
+        #expect(mfInfo.reasoningFormat.wireIdentifier == "message_frame")
+        #expect(mfInfo.thinkingControls.supportsThinking == true)
+
+        var mfParser = ReasoningParser(format: .messageFrame)
+        let mf1 = mfParser.feed("<|message_model|><|content_")
+        let mf2 = mfParser.feed("thinking|>step 1<|end_message|><|message_model|><|content_text|>READY<|end_message|>")
+        let mf3 = mfParser.feed("<|message_model|>lookup<|content_invoke_tool_json|>{\"name\":\"lookup\",\"args\":{}}<|end_message|><|content_model_end_sampling|>")
+        let mfTail = mfParser.finalize()
+        #expect(mf1.thinking + mf2.thinking + mf3.thinking + mfTail.thinking == "step 1")
+        let mfText = mf1.text + mf2.text + mf3.text + mfTail.text
+        #expect(mfText.contains("READY"))
+        #expect(mfText.contains("<|message_model|>lookup<|content_invoke_tool_json|>{\"name\":\"lookup\",\"args\":{}}<|end_message|>"))
+
         // 2. StopSequenceFilter inside StreamingPipeline cuts ONLY visible reply (NEVER thinking!) and echoes `stop_sequence`
         let harness = try TestRouterHarness()
         _ = await harness.registerStub(

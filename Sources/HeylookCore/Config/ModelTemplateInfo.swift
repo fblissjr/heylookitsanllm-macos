@@ -16,6 +16,9 @@ public enum ReasoningFormat: Sendable, Equatable, Codable {
     /// Recipient-addressed channel protocol (`Muse-Glimmer`: `to=self<|message|>...<|eom|><|start|>assistant to=user<|message|>...<|eot|>`).
     case recipientChannel
 
+    /// Message-frame protocol (`Inkling 2`: `<|message_model|><|content_thinking|>...<|end_message|><|message_model|><|content_text|>...<|end_message|>`).
+    case messageFrame
+
     /// Model does not emit structured reasoning blocks.
     case none
 
@@ -30,6 +33,8 @@ public enum ReasoningFormat: Sendable, Equatable, Codable {
             return "harmony"
         case .recipientChannel:
             return "recipient"
+        case .messageFrame:
+            return "message_frame"
         case .none:
             return "none"
         }
@@ -55,6 +60,15 @@ public enum ReasoningFormat: Sendable, Equatable, Codable {
             return ["<|channel|>", "<|message|>", "<|start|>", "<|end|>"]
         case .recipientChannel:
             return ["<|message|>", "<|eom|>", "<|start|>"]
+        case .messageFrame:
+            return [
+                "<|message_model|>",
+                "<|content_thinking|>",
+                "<|content_text|>",
+                "<|content_invoke_tool_json|>",
+                "<|content_invoke_tool_text|>",
+                "<|end_message|>",
+            ]
         case .none:
             return []
         }
@@ -413,7 +427,14 @@ public struct ModelTemplateInfo: Sendable, Equatable {
             return .gemmaChannel(openPrefix: "<|channel>", closeTag: "<channel|>")
         }
 
-        // 4. Tag-pair protocols: `<think>...</think>`, `<|thought|>...<|/thought|>`, `<thought>...</thought>`
+        // 4. Inkling 2 message-frame protocol: `<|message_model|><|content_thinking|>...<|end_message|>`
+        let hasMessageFrameMarkers = (templateText.contains("<|content_thinking|>") || specialTokens.contains("<|content_thinking|>"))
+            && (templateText.contains("<|end_message|>") || specialTokens.contains("<|end_message|>"))
+        if hasMessageFrameMarkers {
+            return .messageFrame
+        }
+
+        // 5. Tag-pair protocols: `<think>...</think>`, `<|thought|>...<|/thought|>`, `<thought>...</thought>`
         let candidatePairs: [(open: String, close: String)] = [
             ("<think>", "</think>"),
             ("<|thought|>", "<|/thought|>"),

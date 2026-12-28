@@ -1404,5 +1404,31 @@ struct EmbeddingsAndSpecializationTests {
                 Issue.record("Expected runtimeUnavailable, got \(err)")
             }
         }
+
+        // 6. Inkling 2 DSpark discovery (mtp.safetensors + text_config.model_max_length + message_frame)
+        let inkDir = sandbox.modelsDir.appendingPathComponent("Inkling-2-Mini-Test", isDirectory: true)
+        try fm.createDirectory(at: inkDir, withIntermediateDirectories: true)
+        try """
+        {
+          "model_type": "inkling2_loop",
+          "text_config": { "model_max_length": 1048576 },
+          "vision_config": { "native_patch_size": 20 },
+          "mtp_config": { "block_size": 8 }
+        }
+        """.write(to: inkDir.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+        try "{{ '<|message_model|><|content_thinking|>t<|end_message|>' }}".write(
+            to: inkDir.appendingPathComponent("chat_template.jinja"),
+            atomically: true,
+            encoding: .utf8
+        )
+        try Data("s".utf8).write(to: inkDir.appendingPathComponent("model.safetensors"))
+        try Data("m".utf8).write(to: inkDir.appendingPathComponent("mtp.safetensors"))
+
+        let inkDiscovered = HeylookConfig.discoverModels(in: [sandbox.modelsDir])
+        let inkDesc = try #require(inkDiscovered.first { $0.modelID == "Inkling-2-Mini-Test" })
+        #expect(inkDesc.contextSize.value == 1_048_576)
+        #expect(inkDesc.tags.contains("mtp"))
+        #expect(inkDesc.reasoningFormat.value == "message_frame")
+        #expect(inkDesc.supportsThinking.value == true)
     }
 }

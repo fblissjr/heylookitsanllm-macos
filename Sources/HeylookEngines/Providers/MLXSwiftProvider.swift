@@ -289,12 +289,20 @@ public actor MLXSwiftProvider: InferenceProvider {
             modelCapable: descriptionState.supportsThinking.value
         )
         let isContinuation = Self.resolveContinuationFlag(for: request)
+        let previewThinkingDepth: String?
+        if let explicitReqDepth = request.thinkingDepth, !explicitReqDepth.isEmpty {
+            previewThinkingDepth = explicitReqDepth
+        } else if !enableThinking, let offDepth = templateInfo.thinkingControls.depthOffValues.first {
+            previewThinkingDepth = offDepth
+        } else {
+            previewThinkingDepth = nil
+        }
         let rendered = try HeylookConfig.renderPromptDetailed(
             in: dirURL,
             system: request.system,
             turns: request.messages,
             thinkingEnabled: enableThinking,
-            thinkingDepth: request.thinkingDepth,
+            thinkingDepth: previewThinkingDepth,
             continuation: isContinuation,
             modelSupportsVision: descriptionState.supportsVision.value,
             modelSupportsAudio: descriptionState.supportsAudio.value
@@ -443,7 +451,9 @@ public actor MLXSwiftProvider: InferenceProvider {
                 )
                 return AsyncThrowingStream { $0.finish(throwing: err) }
             }
-            if templateInfo.reasoningFormat == .harmonyChannel || templateInfo.reasoningFormat == .recipientChannel {
+            if templateInfo.reasoningFormat == .harmonyChannel
+                || templateInfo.reasoningFormat == .recipientChannel
+                || templateInfo.reasoningFormat == .messageFrame {
                 let err = ProviderExecutionError.invalidRequest(
                     detail: "response_format is not supported for channel-hop models ('\(templateInfo.reasoningFormat.wireIdentifier)')."
                 )
@@ -674,7 +684,7 @@ public actor MLXSwiftProvider: InferenceProvider {
         let loader: any TokenizerLoader = HeylookTransformersTokenizerLoader()
         let modelConfig = ModelConfiguration(
             directory: dirURL,
-            extraEOSTokens: self.templateInfo.strippableSpecialTokens,
+            extraEOSTokens: [],
             eosTokenIds: Set(self.templateInfo.eosTokenIDs),
             reasoningConfig: nil
         )
@@ -861,12 +871,20 @@ public actor MLXSwiftProvider: InferenceProvider {
                 configuredCtxLimit = (descCtx.provenance == .configured) ? descCtx.value : nil
             }
 
+            let resolvedThinkingDepth: String?
+            if let explicitReqDepth = request.thinkingDepth, !explicitReqDepth.isEmpty {
+                resolvedThinkingDepth = explicitReqDepth
+            } else if !enableThinking, let offDepth = activeTemplate.thinkingControls.depthOffValues.first {
+                resolvedThinkingDepth = offDepth
+            } else {
+                resolvedThinkingDepth = effectiveSampling.thinkingDepth
+            }
             let rendered = try HeylookConfig.renderPromptDetailed(
                 in: modelDirURL,
                 system: request.system,
                 turns: request.messages,
                 thinkingEnabled: enableThinking,
-                thinkingDepth: effectiveSampling.thinkingDepth ?? request.thinkingDepth,
+                thinkingDepth: resolvedThinkingDepth,
                 continuation: isContinuation,
                 modelSupportsVision: await self.descriptionState.supportsVision.value,
                 modelSupportsAudio: await self.descriptionState.supportsAudio.value

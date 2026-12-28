@@ -53,7 +53,7 @@ Defined in `Sources/HeylookCore/Sampling/SamplerCascade.swift`:
 
 ---
 
-## 2.4 Render-Probe `ThinkingControls`, Template Ladder & 4-Protocol `ReasoningParser`
+## 2.4 Render-Probe `ThinkingControls`, Template Ladder & 5-Protocol `ReasoningParser`
 
 ### Zero-Heuristic Thinking Probe (`ModelTemplateInfo.swift` & `HeylookJinjaRenderer.swift`)
 
@@ -73,12 +73,13 @@ Templates are discovered and inspected in strict precedence order:
 
 `inspectChatTemplate` surfaces every copy found (`sources` ladder), Hugging Face download provenance (`modified_since_download`), `inert_reason` when an override is shadowed, truthful `observedStale: Bool?` (`nil` when unloaded), and `refused_shapes`.
 
-### 4-Protocol Streaming `ReasoningParser` (`Sources/HeylookCore/Parsing/ReasoningParser.swift`)
+### 5-Protocol Streaming `ReasoningParser` (`Sources/HeylookCore/Parsing/ReasoningParser.swift`)
 
-Wait-free character state machines split reasoning vs visible content across four structural reasoning protocols derived by `ModelTemplateInfo`:
+Wait-free character state machines split reasoning vs visible content across five structural reasoning protocols derived by `ModelTemplateInfo`:
 1. `.tagPair` (`<think>...</think>`, `<|thought|>...<|/thought|>`, `<thought>...</thought>`, including open-thinking resume when history ends inside an open think block).
 2. `.gemmaChannel` (`<|channel>thought\n...<channel|>`).
 3. `.harmonyChannel` (`<|channel|>analysis<|message|>...<|end|><|start|>assistant<|channel|>final<|message|>`).
 4. `.recipientChannel` (`to=self<|message|>...<|eom|><|start|>assistant to=user<|message|>...<|eot|>`).
+5. `.messageFrame` (`Inkling 2`: `<|message_model|>[header]<|content_thinking|>...<|end_message|><|message_model|><|content_text|>...<|end_message|>`, preserving tool-call frames verbatim).
 
 `forceEndReasoning()` closes active reasoning cleanly when mid-generation stop/think-end is triggered (`POST /v1/requests/{id}/reasoning-end`), while `StripSpecials` filters trailing special tokens without hardcoding model IDs.
