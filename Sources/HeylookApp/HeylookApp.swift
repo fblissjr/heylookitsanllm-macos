@@ -82,7 +82,7 @@ struct HeylookApp: App {
 
         MenuBarExtra(
             "Heylook",
-            systemImage: viewModel.isServerRunning ? "bolt.horizontal.circle.fill" : "bolt.horizontal.circle"
+            systemImage: viewModel.modelsPerf.isServerRunning ? "bolt.horizontal.circle.fill" : "bolt.horizontal.circle"
         ) {
             HeylookMenuBarMenuContent(viewModel: viewModel)
         }
@@ -99,7 +99,7 @@ private struct HeylookNewItemCommandsView: View {
         Button {
             openAndActivateWorkbench()
             viewModel.activeSurface = .chat
-            viewModel.createNewConversation()
+            viewModel.chat.createNewConversation()
         } label: {
             Label("New Conversation", systemImage: "plus.bubble")
                 .labelStyle(.titleAndIcon)
@@ -109,7 +109,7 @@ private struct HeylookNewItemCommandsView: View {
         Button {
             openAndActivateWorkbench()
             viewModel.activeSurface = .notebook
-            viewModel.createNewNotebook()
+            viewModel.notebookPresets.createNewNotebook()
         } label: {
             Label("New Notebook", systemImage: "doc.badge.plus")
                 .labelStyle(.titleAndIcon)
@@ -156,8 +156,8 @@ private struct HeylookMenuBarMenuContent: View {
                 .font(.headline)
 
             Text(
-                viewModel.isServerRunning
-                    ? "Online • 127.0.0.1:\(viewModel.serverPort)"
+                viewModel.modelsPerf.isServerRunning
+                    ? "Online • 127.0.0.1:\(viewModel.modelsPerf.serverPort)"
                     : "Server Stopped"
             )
             .font(.caption.monospaced())
@@ -165,17 +165,17 @@ private struct HeylookMenuBarMenuContent: View {
             Text(
                 String(
                     format: "Memory: %d MB Metal • %d MB RSS • %.1f GB Sys RAM • %.0f%% CPU",
-                    viewModel.memorySnapshot.metalCurrentAllocatedMB,
-                    viewModel.memorySnapshot.processResidentMB,
-                    viewModel.memorySnapshot.ramUsedGB,
-                    viewModel.memorySnapshot.cpuPercent
+                    viewModel.modelsPerf.memorySnapshot.metalCurrentAllocatedMB,
+                    viewModel.modelsPerf.memorySnapshot.processResidentMB,
+                    viewModel.modelsPerf.memorySnapshot.ramUsedGB,
+                    viewModel.modelsPerf.memorySnapshot.cpuPercent
                 )
             )
             .font(.caption2.monospaced())
             .foregroundStyle(.secondary)
 
-            let gpuList = viewModel.schedulerMetrics.loadedGPUModels
-            let aneList = viewModel.schedulerMetrics.loadedANEModels
+            let gpuList = viewModel.modelsPerf.schedulerMetrics.loadedGPUModels
+            let aneList = viewModel.modelsPerf.schedulerMetrics.loadedANEModels
             if gpuList.isEmpty && aneList.isEmpty {
                 Text("Residency: 0 GPU • 0 ANE models loaded")
                     .font(.caption2)
@@ -206,17 +206,17 @@ private struct HeylookMenuBarMenuContent: View {
             }
 
             Button {
-                Task { await viewModel.toggleServer() }
+                Task { await viewModel.modelsPerf.toggleServer() }
             } label: {
                 Label(
-                    viewModel.isServerRunning ? "Stop Server" : "Start Server",
-                    systemImage: viewModel.isServerRunning ? "stop.circle" : "play.circle"
+                    viewModel.modelsPerf.isServerRunning ? "Stop Server" : "Start Server",
+                    systemImage: viewModel.modelsPerf.isServerRunning ? "stop.circle" : "play.circle"
                 )
                 .labelStyle(.titleAndIcon)
             }
 
             Button {
-                Task { await viewModel.unloadAllModels() }
+                Task { await viewModel.modelsPerf.unloadAllModels() }
             } label: {
                 Label("Unload All Models", systemImage: "eject.circle")
                     .labelStyle(.titleAndIcon)
@@ -244,6 +244,8 @@ struct HeylookSettingsView: View {
     @State private var showClearDataConfirmation: Bool = false
 
     var body: some View {
+        @Bindable var modelsPerf = viewModel.modelsPerf
+        @Bindable var embeddings = viewModel.embeddings
         TabView {
             Tab("Server & Network", systemImage: "network") {
                 Form {
@@ -251,18 +253,18 @@ struct HeylookSettingsView: View {
                         LabeledContent("Server Status") {
                             HStack(spacing: 8) {
                                 Circle()
-                                    .fill(viewModel.isServerRunning ? Color.green : Color.secondary)
+                                    .fill(viewModel.modelsPerf.isServerRunning ? Color.green : Color.secondary)
                                     .frame(width: 8, height: 8)
-                                Text(viewModel.isServerRunning ? "Online (127.0.0.1:\(viewModel.serverPort))" : "Offline")
+                                Text(viewModel.modelsPerf.isServerRunning ? "Online (127.0.0.1:\(viewModel.modelsPerf.serverPort))" : "Offline")
                                     .font(.caption.monospaced())
-                                Button(viewModel.isServerRunning ? "Stop" : "Start") {
-                                    Task { await viewModel.toggleServer() }
+                                Button(viewModel.modelsPerf.isServerRunning ? "Stop" : "Start") {
+                                    Task { await viewModel.modelsPerf.toggleServer() }
                                 }
                                 .buttonStyle(.borderedProminent)
                                 .controlSize(.small)
                             }
                         }
-                        TextField("Remote Peer URL", text: $viewModel.remoteServerURLString)
+                        TextField("Remote Peer URL", text: $modelsPerf.remoteServerURLString)
                             .font(.caption.monospaced())
                     }
                 }
@@ -278,12 +280,12 @@ struct HeylookSettingsView: View {
                                 .foregroundStyle(.orange)
                         }
 
-                        if viewModel.config.scanFolders.isEmpty {
+                        if viewModel.modelsPerf.config.scanFolders.isEmpty {
                             Text("No scan_folders configured in heylook.toml.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         } else {
-                            ForEach(viewModel.config.scanFolders, id: \.self) { folder in
+                            ForEach(viewModel.modelsPerf.config.scanFolders, id: \.self) { folder in
                                 HStack {
                                     Image(systemName: "folder.fill")
                                         .foregroundStyle(.secondary)
@@ -293,7 +295,7 @@ struct HeylookSettingsView: View {
                                         .truncationMode(.middle)
                                     Spacer()
                                     Button(role: .destructive) {
-                                        Task { await viewModel.removeModelScanFolder(folder) }
+                                        Task { await viewModel.modelsPerf.removeModelScanFolder(folder) }
                                     } label: {
                                         Image(systemName: "minus.circle.fill")
                                             .foregroundStyle(.red)
@@ -316,7 +318,7 @@ struct HeylookSettingsView: View {
                             .disabled(HeylookConfig.isReadOnlyModelConfig)
 
                             Button {
-                                Task { await viewModel.rescanConfiguredModels() }
+                                Task { await viewModel.modelsPerf.rescanConfiguredModels() }
                             } label: {
                                 Label("Re-scan Models", systemImage: "arrow.clockwise")
                             }
@@ -334,7 +336,7 @@ struct HeylookSettingsView: View {
                     if case .success(let urls) = result {
                         Task {
                             for url in urls {
-                                await viewModel.addModelScanFolder(url)
+                                await modelsPerf.addModelScanFolder(url)
                             }
                         }
                     }
@@ -344,11 +346,11 @@ struct HeylookSettingsView: View {
             Tab("Embeddings & ANE", systemImage: "sparkles.rectangle.stack") {
                 Form {
                     Section("Default Checkpoint & Server") {
-                        TextField("Embedding Checkpoint Path", text: $viewModel.checkpointPath)
+                        TextField("Embedding Checkpoint Path", text: $embeddings.checkpointPath)
                             .font(.caption.monospaced())
-                        TextField("Embedding Server URL", text: $viewModel.embeddingServerURLString)
+                        TextField("Embedding Server URL", text: $embeddings.embeddingServerURLString)
                             .font(.caption.monospaced())
-                        Toggle("Include Video Soundtrack (16 kHz Audio)", isOn: $viewModel.loadAudioFromVideo)
+                        Toggle("Include Video Soundtrack (16 kHz Audio)", isOn: $embeddings.loadAudioFromVideo)
                     }
                 }
                 .formStyle(.grouped)
@@ -358,7 +360,7 @@ struct HeylookSettingsView: View {
                 Form {
                     Section("SQLite Store Maintenance") {
                         LabeledContent("Conversations & Notebooks") {
-                            Text("\(viewModel.conversations.count) conversations • \(viewModel.notebooks.count) notebooks • \(viewModel.presets.count) presets")
+                            Text("\(viewModel.chat.conversations.count) conversations • \(viewModel.notebookPresets.notebooks.count) notebooks • \(viewModel.notebookPresets.presets.count) presets")
                                 .font(.caption.monospaced())
                                 .foregroundStyle(.secondary)
                         }

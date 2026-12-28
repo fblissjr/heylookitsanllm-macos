@@ -99,9 +99,9 @@ public struct HeylookRootView: View {
 
     private var activeModelSelectionBinding: Binding<String> {
         Binding(
-            get: { viewModel.selectedModelID },
+            get: { viewModel.modelsPerf.selectedModelID },
             set: { newID in
-                viewModel.selectGenerationModel(newID)
+                viewModel.chat.selectGenerationModel(newID)
             }
         )
     }
@@ -111,7 +111,7 @@ public struct HeylookRootView: View {
     }
 
     public var body: some View {
-        let genModels = viewModel.generationModels
+        let genModels = viewModel.modelsPerf.generationModels
         let contrastStyle = AdaptiveContrastStyle(colorSchemeContrast)
         NavigationSplitView(columnVisibility: $columnVisibility) {
             HeylookSidebarView(viewModel: viewModel)
@@ -126,10 +126,10 @@ public struct HeylookRootView: View {
                     Divider()
                 }
 
-                if viewModel.registeredModels.isEmpty {
+                if viewModel.modelsPerf.registeredModels.isEmpty {
                     EmptyModelsDiscoveryBanner(
                         contrastStyle: contrastStyle,
-                        onRescan: { Task { await viewModel.rescanConfiguredModels() } },
+                        onRescan: { Task { await viewModel.modelsPerf.rescanConfiguredModels() } },
                         onOpenModels: { viewModel.activeSurface = .models },
                         onOpenPerf: { viewModel.activeSurface = .perf }
                     )
@@ -161,17 +161,17 @@ public struct HeylookRootView: View {
                     switch viewModel.activeSurface {
                     case .embeddings:
                         EmbeddingsInspectorView(
-                            hit: viewModel.selectedHit,
-                            selectedDimension: viewModel.selectedDimension,
+                            hit: viewModel.embeddings.selectedHit,
+                            selectedDimension: viewModel.embeddings.selectedDimension,
                             onSelectDimension: { dim in
-                                viewModel.selectedDimension = dim
-                                Task { await viewModel.runEmbeddingSearch() }
+                                viewModel.embeddings.selectedDimension = dim
+                                Task { await viewModel.embeddings.runEmbeddingSearch() }
                             },
                             onSendToCompare: { hit in
-                                viewModel.sendHitToPairwiseCompare(hit)
+                                viewModel.embeddings.sendHitToPairwiseCompare(hit)
                             },
                             onPinToLab: { hit in
-                                Task { await viewModel.pinHitToRetrievalLab(hit) }
+                                Task { await viewModel.embeddings.pinHitToRetrievalLab(hit) }
                             }
                         )
                     case .chat, .notebook, .presets, .models, .perf:
@@ -186,12 +186,12 @@ public struct HeylookRootView: View {
                         if genModels.isEmpty {
                             Text("No Generation Models").tag("")
                         }
-                        if !viewModel.selectedModelID.isEmpty,
-                           !genModels.contains(where: { $0.modelID == viewModel.selectedModelID }) {
-                            Text("○ \(viewModel.selectedModelID)").tag(viewModel.selectedModelID)
+                        if !viewModel.modelsPerf.selectedModelID.isEmpty,
+                           !genModels.contains(where: { $0.modelID == viewModel.modelsPerf.selectedModelID }) {
+                            Text("○ \(viewModel.modelsPerf.selectedModelID)").tag(viewModel.modelsPerf.selectedModelID)
                         }
                         ForEach(genModels) { model in
-                            let dot = viewModel.loadingModelIDs.contains(model.modelID)
+                            let dot = viewModel.modelsPerf.loadingModelIDs.contains(model.modelID)
                                 ? "◐"
                                 : (model.isLoaded ? "●" : "○")
                             Text("\(dot) \(model.modelID)").tag(model.modelID)
@@ -226,17 +226,17 @@ public struct HeylookRootView: View {
                 #if os(iOS)
                 ToolbarOverflowMenu {
                     Button {
-                        Task { await viewModel.rescanConfiguredModels() }
+                        Task { await viewModel.modelsPerf.rescanConfiguredModels() }
                     } label: {
                         Label("Re-scan Models", systemImage: "arrow.clockwise")
                     }
 
                     Button {
-                        Task { await viewModel.toggleServer() }
+                        Task { await viewModel.modelsPerf.toggleServer() }
                     } label: {
                         Label(
-                            viewModel.isServerRunning ? "Stop HTTP Server" : "Start HTTP Server",
-                            systemImage: viewModel.isServerRunning ? "stop.circle" : "play.circle"
+                            viewModel.modelsPerf.isServerRunning ? "Stop HTTP Server" : "Start HTTP Server",
+                            systemImage: viewModel.modelsPerf.isServerRunning ? "stop.circle" : "play.circle"
                         )
                     }
                 }
@@ -259,23 +259,23 @@ public struct HeylookRootView: View {
             .confirmationDialog(
                 "Replace System Prompt?",
                 isPresented: Binding(
-                    get: { viewModel.pendingPromptReplacement != nil },
+                    get: { viewModel.activeDocumentSettings.pendingPromptReplacement != nil },
                     set: { isPresented in
-                        if !isPresented { viewModel.cancelPendingPromptReplacement() }
+                        if !isPresented { viewModel.activeDocumentSettings.cancelPendingPromptReplacement() }
                     }
                 )
             ) {
                 Button("Replace Prompt & Apply", role: .destructive) {
-                    viewModel.confirmPendingPromptReplacement(replacePrompt: true)
+                    viewModel.activeDocumentSettings.confirmPendingPromptReplacement(replacePrompt: true)
                 }
                 Button("Apply Settings Only") {
-                    viewModel.confirmPendingPromptReplacement(replacePrompt: false)
+                    viewModel.activeDocumentSettings.confirmPendingPromptReplacement(replacePrompt: false)
                 }
                 Button("Cancel", role: .cancel) {
-                    viewModel.cancelPendingPromptReplacement()
+                    viewModel.activeDocumentSettings.cancelPendingPromptReplacement()
                 }
             } message: {
-                if let pending = viewModel.pendingPromptReplacement {
+                if let pending = viewModel.activeDocumentSettings.pendingPromptReplacement {
                     Text("Preset \"\(pending.preset.name)\" includes a system prompt. Replace the current prompt, or copy only its sampler settings?")
                 }
             }
@@ -315,48 +315,48 @@ public struct HeylookRootView: View {
             viewModel.pendingConfirmation = nil
             return .handled
         }
-        if viewModel.pendingPromptReplacement != nil {
-            viewModel.cancelPendingPromptReplacement()
+        if viewModel.activeDocumentSettings.pendingPromptReplacement != nil {
+            viewModel.activeDocumentSettings.cancelPendingPromptReplacement()
             return .handled
         }
-        if viewModel.editingSidecarModel != nil {
-            viewModel.editingSidecarModel = nil
+        if viewModel.modelsPerf.editingSidecarModel != nil {
+            viewModel.modelsPerf.editingSidecarModel = nil
             return .handled
         }
-        if viewModel.showMLXConverterSheet {
-            viewModel.showMLXConverterSheet = false
+        if viewModel.modelsPerf.showMLXConverterSheet {
+            viewModel.modelsPerf.showMLXConverterSheet = false
             return .handled
         }
-        if viewModel.showEvalLabDrawer {
-            viewModel.showEvalLabDrawer = false
+        if viewModel.embeddings.showEvalLabDrawer {
+            viewModel.embeddings.showEvalLabDrawer = false
             return .handled
         }
         if viewModel.showLoadPanel {
             viewModel.showLoadPanel = false
             return .handled
         }
-        if viewModel.pendingModelSwitchTargetID != nil {
-            viewModel.cancelPendingModelSwitch()
+        if viewModel.chat.pendingModelSwitchTargetID != nil {
+            viewModel.chat.cancelPendingModelSwitch()
             return .handled
         }
-        if viewModel.editingMessageID != nil {
-            viewModel.cancelEditingMessage()
+        if viewModel.chat.editingMessageID != nil {
+            viewModel.chat.cancelEditingMessage()
             return .handled
         }
-        if viewModel.showPromptPreview {
-            viewModel.showPromptPreview = false
+        if viewModel.chat.showPromptPreview {
+            viewModel.chat.showPromptPreview = false
             return .handled
         }
         if viewModel.showInspector {
             viewModel.showInspector = false
             return .handled
         }
-        if viewModel.isGenerating {
-            viewModel.cancelGeneration()
+        if viewModel.chat.isGenerating {
+            viewModel.chat.cancelGeneration()
             return .handled
         }
-        if viewModel.isNotebookGenerating {
-            viewModel.cancelNotebookGeneration()
+        if viewModel.notebookPresets.isNotebookGenerating {
+            viewModel.notebookPresets.cancelNotebookGeneration()
             return .handled
         }
         return .ignored
@@ -542,7 +542,7 @@ private struct HeylookSidebarView: View {
                 _ = provider.loadObject(ofClass: URL.self) { url, _ in
                     guard let url else { return }
                     Task { @MainActor in
-                        viewModel.startIndexing([url])
+                        viewModel.embeddings.startIndexing([url])
                     }
                 }
             }
@@ -552,18 +552,18 @@ private struct HeylookSidebarView: View {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
                     Circle()
-                        .fill(viewModel.isServerRunning ? Color.green : Color.secondary.opacity(0.5))
+                        .fill(viewModel.modelsPerf.isServerRunning ? Color.green : Color.secondary.opacity(0.5))
                         .frame(width: 8, height: 8)
-                    Text(viewModel.isServerRunning ? "Server :\(viewModel.serverPort)" : "Server Offline")
+                    Text(viewModel.modelsPerf.isServerRunning ? "Server :\(viewModel.modelsPerf.serverPort)" : "Server Offline")
                         .font(.caption.monospaced())
                     Spacer()
-                    Button(viewModel.isServerRunning ? "Stop" : "Serve") {
-                        Task { await viewModel.toggleServer() }
+                    Button(viewModel.modelsPerf.isServerRunning ? "Stop" : "Serve") {
+                        Task { await viewModel.modelsPerf.toggleServer() }
                     }
                     .buttonStyle(.glass)
                     .controlSize(.small)
                 }
-                Text("\(viewModel.schedulerMetrics.loadedGPUModels.count) GPU • \(viewModel.schedulerMetrics.loadedANEModels.count) ANE")
+                Text("\(viewModel.modelsPerf.schedulerMetrics.loadedGPUModels.count) GPU • \(viewModel.modelsPerf.schedulerMetrics.loadedANEModels.count) ANE")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
@@ -576,11 +576,11 @@ private struct HeylookSidebarView: View {
 
     private func isSurfaceBusy(_ surface: HeylookSurface) -> Bool {
         switch surface {
-        case .chat: return viewModel.isGenerating
-        case .notebook: return viewModel.isNotebookGenerating
+        case .chat: return viewModel.chat.isGenerating
+        case .notebook: return viewModel.notebookPresets.isNotebookGenerating
         case .presets: return false
-        case .embeddings: return viewModel.isIndexing
-        case .models: return !viewModel.loadingModelIDs.isEmpty
+        case .embeddings: return viewModel.embeddings.isIndexing
+        case .models: return !viewModel.modelsPerf.loadingModelIDs.isEmpty
         case .perf: return false
         }
     }
@@ -588,17 +588,17 @@ private struct HeylookSidebarView: View {
     private func badgeText(for surface: HeylookSurface) -> String? {
         switch surface {
         case .chat:
-            return viewModel.conversations.isEmpty ? nil : "\(viewModel.conversations.count)"
+            return viewModel.chat.conversations.isEmpty ? nil : "\(viewModel.chat.conversations.count)"
         case .notebook:
-            return viewModel.notebooks.isEmpty ? nil : "\(viewModel.notebooks.count)"
+            return viewModel.notebookPresets.notebooks.isEmpty ? nil : "\(viewModel.notebookPresets.notebooks.count)"
         case .presets:
-            return viewModel.presets.isEmpty ? nil : "\(viewModel.presets.count)"
+            return viewModel.notebookPresets.presets.isEmpty ? nil : "\(viewModel.notebookPresets.presets.count)"
         case .embeddings:
-            return viewModel.artifactCount > 0 ? "\(viewModel.artifactCount)" : nil
+            return viewModel.embeddings.artifactCount > 0 ? "\(viewModel.embeddings.artifactCount)" : nil
         case .models:
-            return viewModel.registeredModels.isEmpty ? nil : "\(viewModel.registeredModels.count)"
+            return viewModel.modelsPerf.registeredModels.isEmpty ? nil : "\(viewModel.modelsPerf.registeredModels.count)"
         case .perf:
-            return viewModel.isServerRunning ? "LIVE" : nil
+            return viewModel.modelsPerf.isServerRunning ? "LIVE" : nil
         }
     }
 }
@@ -612,10 +612,11 @@ private struct ChatConversationsSidebarSection: View {
     @State private var renameDraftTitle: String = ""
 
     var body: some View {
+        @Bindable var chat = viewModel.chat
         let contrastStyle = AdaptiveContrastStyle(colorSchemeContrast)
         Section {
             Button {
-                viewModel.createNewConversation()
+                viewModel.chat.createNewConversation()
             } label: {
                 Label("New Conversation", systemImage: "plus.bubble")
                     .font(.caption.weight(.semibold))
@@ -623,17 +624,17 @@ private struct ChatConversationsSidebarSection: View {
             }
             .buttonStyle(.plain)
 
-            if viewModel.conversations.count > 3 || !viewModel.conversationSearchQuery.isEmpty {
+            if viewModel.chat.conversations.count > 3 || !viewModel.chat.conversationSearchQuery.isEmpty {
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
-                    TextField("Filter conversations…", text: $viewModel.conversationSearchQuery)
+                    TextField("Filter conversations…", text: $chat.conversationSearchQuery)
                         .textFieldStyle(.plain)
                         .font(.caption)
-                    if !viewModel.conversationSearchQuery.isEmpty {
+                    if !viewModel.chat.conversationSearchQuery.isEmpty {
                         Button {
-                            viewModel.conversationSearchQuery = ""
+                            viewModel.chat.conversationSearchQuery = ""
                         } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .font(.caption2)
@@ -651,11 +652,11 @@ private struct ChatConversationsSidebarSection: View {
                 )
             }
 
-            ForEach(viewModel.filteredConversations) { conv in
-                let isSelected = viewModel.selectedConversationID == conv.id
-                let isStreamingHere = viewModel.isGenerating && viewModel.generatingConversationID == conv.id
+            ForEach(viewModel.chat.filteredConversations) { conv in
+                let isSelected = viewModel.chat.selectedConversationID == conv.id
+                let isStreamingHere = viewModel.chat.isGenerating && viewModel.chat.generatingConversationID == conv.id
                 Button {
-                    viewModel.selectConversation(conv.id)
+                    viewModel.chat.selectConversation(conv.id)
                 } label: {
                     HStack(spacing: 6) {
                         VStack(alignment: .leading, spacing: 2) {
@@ -701,7 +702,7 @@ private struct ChatConversationsSidebarSection: View {
                     }
 
                     Button {
-                        viewModel.cloneConversation(id: conv.id)
+                        viewModel.chat.cloneConversation(id: conv.id)
                     } label: {
                         Label("Clone Conversation", systemImage: "doc.on.doc")
                             .labelStyle(.titleAndIcon)
@@ -729,7 +730,7 @@ private struct ChatConversationsSidebarSection: View {
                 Text("Conversations")
                 Spacer()
                 Button {
-                    viewModel.createNewConversation()
+                    viewModel.chat.createNewConversation()
                 } label: {
                     Image(systemName: "square.and.pencil")
                         .font(.caption)
@@ -748,7 +749,7 @@ private struct ChatConversationsSidebarSection: View {
         ) { conv in
             TextField("Conversation title", text: $renameDraftTitle)
             Button("Save") {
-                viewModel.renameConversation(id: conv.id, newTitle: renameDraftTitle)
+                viewModel.chat.renameConversation(id: conv.id, newTitle: renameDraftTitle)
                 renamingConversation = nil
             }
             Button("Cancel", role: .cancel) {
@@ -764,7 +765,7 @@ private struct NotebooksSidebarSection: View {
     var body: some View {
         Section {
             Button {
-                viewModel.createNewNotebook()
+                viewModel.notebookPresets.createNewNotebook()
             } label: {
                 Label("New Notebook", systemImage: "doc.badge.plus")
                     .font(.caption.weight(.semibold))
@@ -772,10 +773,10 @@ private struct NotebooksSidebarSection: View {
             }
             .buttonStyle(.plain)
 
-            ForEach(viewModel.notebooks) { nb in
-                let isSelected = viewModel.selectedNotebookID == nb.id
+            ForEach(viewModel.notebookPresets.notebooks) { nb in
+                let isSelected = viewModel.notebookPresets.selectedNotebookID == nb.id
                 Button {
-                    viewModel.selectNotebook(nb.id)
+                    viewModel.notebookPresets.selectNotebook(nb.id)
                 } label: {
                     HStack(spacing: 6) {
                         VStack(alignment: .leading, spacing: 2) {
@@ -790,7 +791,7 @@ private struct NotebooksSidebarSection: View {
                             }
                         }
                         Spacer(minLength: 0)
-                        if isSelected && viewModel.isNotebookGenerating {
+                        if isSelected && viewModel.notebookPresets.isNotebookGenerating {
                             ProgressView()
                                 .controlSize(.mini)
                         }
@@ -824,7 +825,7 @@ private struct NotebooksSidebarSection: View {
                 Text("Saved Notebooks")
                 Spacer()
                 Button {
-                    viewModel.createNewNotebook()
+                    viewModel.notebookPresets.createNewNotebook()
                 } label: {
                     Image(systemName: "plus")
                         .font(.caption)
@@ -844,13 +845,13 @@ private struct PresetsSidebarSection: View {
             HStack {
                 Image(systemName: "dial.medium")
                     .foregroundStyle(.teal)
-                Text(viewModel.selectedPresetName ?? "Model Defaults")
+                Text(viewModel.activeDocumentSettings.selectedPresetName ?? "Model Defaults")
                     .font(.caption.weight(.semibold))
                     .lineLimit(1)
                 Spacer()
-                if viewModel.selectedPresetName != nil || viewModel.hasAnyManualSamplerOverride {
+                if viewModel.activeDocumentSettings.selectedPresetName != nil || viewModel.activeDocumentSettings.hasAnyManualSamplerOverride {
                     Button("Reset") {
-                        viewModel.clearPresetSelection()
+                        viewModel.activeDocumentSettings.clearPresetSelection()
                     }
                     .font(.caption2)
                     .buttonStyle(.borderless)
@@ -860,13 +861,13 @@ private struct PresetsSidebarSection: View {
 
         Section("Scope Filter") {
             Button {
-                viewModel.presetScopeFilter = nil
+                viewModel.notebookPresets.presetScopeFilter = nil
             } label: {
                 HStack {
                     Text("All Presets")
-                        .fontWeight(viewModel.presetScopeFilter == nil ? .semibold : .regular)
+                        .fontWeight(viewModel.notebookPresets.presetScopeFilter == nil ? .semibold : .regular)
                     Spacer()
-                    Text("\(viewModel.presets.count)")
+                    Text("\(viewModel.notebookPresets.presets.count)")
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
@@ -875,13 +876,13 @@ private struct PresetsSidebarSection: View {
             .buttonStyle(.plain)
 
             Button {
-                viewModel.presetScopeFilter = "sampler"
+                viewModel.notebookPresets.presetScopeFilter = "sampler"
             } label: {
                 HStack {
                     Text("Sampler Only")
-                        .fontWeight(viewModel.presetScopeFilter == "sampler" ? .semibold : .regular)
+                        .fontWeight(viewModel.notebookPresets.presetScopeFilter == "sampler" ? .semibold : .regular)
                     Spacer()
-                    Text("\(viewModel.presets.filter { $0.scope == "sampler" }.count)")
+                    Text("\(viewModel.notebookPresets.presets.filter { $0.scope == "sampler" }.count)")
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
@@ -890,13 +891,13 @@ private struct PresetsSidebarSection: View {
             .buttonStyle(.plain)
 
             Button {
-                viewModel.presetScopeFilter = "full"
+                viewModel.notebookPresets.presetScopeFilter = "full"
             } label: {
                 HStack {
                     Text("Full (+ System Prompt)")
-                        .fontWeight(viewModel.presetScopeFilter == "full" ? .semibold : .regular)
+                        .fontWeight(viewModel.notebookPresets.presetScopeFilter == "full" ? .semibold : .regular)
                     Spacer()
-                    Text("\(viewModel.presets.filter { $0.scope == "full" }.count)")
+                    Text("\(viewModel.notebookPresets.presets.filter { $0.scope == "full" }.count)")
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
@@ -913,13 +914,13 @@ private struct ModelsFilterSidebarSection: View {
     var body: some View {
         Section("Provider Filter") {
             Button {
-                viewModel.selectedProviderFilter = nil
+                viewModel.modelsPerf.selectedProviderFilter = nil
             } label: {
                 HStack {
                     Label("All Providers", systemImage: "square.stack.3d.up")
-                        .fontWeight(viewModel.selectedProviderFilter == nil ? .semibold : .regular)
+                        .fontWeight(viewModel.modelsPerf.selectedProviderFilter == nil ? .semibold : .regular)
                     Spacer()
-                    Text("\(viewModel.registeredModels.count)")
+                    Text("\(viewModel.modelsPerf.registeredModels.count)")
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
@@ -928,13 +929,13 @@ private struct ModelsFilterSidebarSection: View {
             .buttonStyle(.plain)
 
             ForEach(EngineProviderKind.allCases, id: \.self) { provider in
-                let count = viewModel.modelCountsByProvider[provider] ?? 0
+                let count = viewModel.modelsPerf.modelCountsByProvider[provider] ?? 0
                 Button {
-                    viewModel.selectedProviderFilter = provider
+                    viewModel.modelsPerf.selectedProviderFilter = provider
                 } label: {
                     HStack {
                         Text(provider.displayName)
-                            .fontWeight(viewModel.selectedProviderFilter == provider ? .semibold : .regular)
+                            .fontWeight(viewModel.modelsPerf.selectedProviderFilter == provider ? .semibold : .regular)
                         Spacer()
                         Text("\(count)")
                             .font(.caption2.monospacedDigit())
@@ -948,23 +949,23 @@ private struct ModelsFilterSidebarSection: View {
 
         Section("Model Actions") {
             Button {
-                Task { await viewModel.rescanConfiguredModels() }
+                Task { await viewModel.modelsPerf.rescanConfiguredModels() }
             } label: {
                 Label("Re-scan heylook.toml", systemImage: "arrow.clockwise")
             }
             .buttonStyle(.plain)
 
             Button {
-                viewModel.convertingSourceModel = nil
-                viewModel.showMLXConverterSheet = true
+                viewModel.modelsPerf.convertingSourceModel = nil
+                viewModel.modelsPerf.showMLXConverterSheet = true
             } label: {
                 Label("Quantize / Convert MLX…", systemImage: "cube.transparent")
             }
             .buttonStyle(.plain)
 
             Button(role: .destructive) {
-                if viewModel.schedulerMetrics.loadedGPUModels.isEmpty && viewModel.schedulerMetrics.loadedANEModels.isEmpty {
-                    Task { await viewModel.unloadAllModels() }
+                if viewModel.modelsPerf.schedulerMetrics.loadedGPUModels.isEmpty && viewModel.modelsPerf.schedulerMetrics.loadedANEModels.isEmpty {
+                    Task { await viewModel.modelsPerf.unloadAllModels() }
                 } else {
                     viewModel.pendingConfirmation = .unloadAllModels
                 }
@@ -982,25 +983,25 @@ private struct PerfQuickActionsSidebarSection: View {
     var body: some View {
         Section("Telemetry & Server") {
             Button {
-                Task { await viewModel.refreshMetrics() }
+                Task { await viewModel.modelsPerf.refreshMetrics() }
             } label: {
                 Label("Refresh Telemetry", systemImage: "arrow.clockwise")
             }
             .buttonStyle(.plain)
 
             Button {
-                Task { await viewModel.toggleServer() }
+                Task { await viewModel.modelsPerf.toggleServer() }
             } label: {
                 Label(
-                    viewModel.isServerRunning ? "Stop HTTP Server" : "Start HTTP Server",
-                    systemImage: viewModel.isServerRunning ? "stop.circle" : "play.circle"
+                    viewModel.modelsPerf.isServerRunning ? "Stop HTTP Server" : "Start HTTP Server",
+                    systemImage: viewModel.modelsPerf.isServerRunning ? "stop.circle" : "play.circle"
                 )
             }
             .buttonStyle(.plain)
 
             Button(role: .destructive) {
-                if viewModel.schedulerMetrics.loadedGPUModels.isEmpty && viewModel.schedulerMetrics.loadedANEModels.isEmpty {
-                    Task { await viewModel.unloadAllModels() }
+                if viewModel.modelsPerf.schedulerMetrics.loadedGPUModels.isEmpty && viewModel.modelsPerf.schedulerMetrics.loadedANEModels.isEmpty {
+                    Task { await viewModel.modelsPerf.unloadAllModels() }
                 } else {
                     viewModel.pendingConfirmation = .unloadAllModels
                 }

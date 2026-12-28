@@ -33,11 +33,6 @@ public struct CoreAIBundleManifest: Codable, Sendable, Equatable {
         kind.lowercased() == "speech_recognizer" || speechArchitecture != nil
     }
 
-    public var isCoreMLCohereSpeech: Bool {
-        guard isSpeechRecognizer, let arch = speechArchitecture?.lowercased() else { return false }
-        return arch == "cohere_asr_v2" || arch == "cohere_asr"
-    }
-
     public init(
         name: String,
         kind: String = "llm",
@@ -235,7 +230,6 @@ public actor CoreAIProvider: InferenceProvider {
     public nonisolated let isSystemSpeechProvider: Bool
     private let templateInfo: ModelTemplateInfo
     private var descriptionState: EngineDescription
-    private var prefixCache = PrefixCacheTracker()
     private var bundleManifest: CoreAIBundleManifest?
     private let speechService: SpeechTranscriptionService?
     private var lastContextUsed: Int?
@@ -381,7 +375,7 @@ public actor CoreAIProvider: InferenceProvider {
             loadedTemplateText: nil,
             runtimeCaps: nil,
             speculativeInForce: nil,
-            isPrefixCacheWarm: prefixCache.isWarm,
+            isPrefixCacheWarm: false,
             contextUsed: lastContextUsed
         )
     }
@@ -471,7 +465,6 @@ public actor CoreAIProvider: InferenceProvider {
     }
 
     public func clearCache() async -> Bool {
-        prefixCache.reset()
         lastContextUsed = nil
         #if canImport(CoreAILanguageModels)
         engineCachedTokenIDs.removeAll()
@@ -522,7 +515,13 @@ public actor CoreAIProvider: InferenceProvider {
         }
 
         let placement = descriptionState.computePlacement.value
-        let cacheReport = prefixCache.evaluate(system: request.system, messages: request.messages)
+        let cacheReport = CacheReport(
+            promptTokens: 0,
+            cachedTokens: 0,
+            processedTokens: 0,
+            outcome: .miss,
+            cause: "cold"
+        )
         let enableThinking = (effectiveSampling.thinking ?? true) && descriptionState.supportsThinking.value
         let resolvedStops = effectiveSampling.stopSequences ?? request.stopSequences ?? []
 
@@ -566,9 +565,7 @@ public actor CoreAIProvider: InferenceProvider {
         return try await ephemeralService.transcribeAudio(wavData: wavData, languageHint: languageHint)
     }
 
-    private func recordAssistantTurn(_ reply: String) {
-        prefixCache.recordAssistantReply(reply)
-    }
+    private func recordAssistantTurn(_ reply: String) {}
 
     private func recordContextUsed(_ total: Int) {
         lastContextUsed = total

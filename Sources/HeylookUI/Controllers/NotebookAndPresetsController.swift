@@ -65,6 +65,7 @@ public final class NotebookAndPresetsController {
     public let scheduler: ComputeScheduler
     public let registry: RequestRegistry
     public let notebookSettings: DocumentSettingsController
+    public let localService: WorkbenchService?
 
     // MARK: - Notebook State
 
@@ -122,6 +123,7 @@ public final class NotebookAndPresetsController {
 
     // MARK: - Shell Dependencies & Callbacks
 
+    @ObservationIgnored private var activeCancellationSignal: StreamCancellationSignal?
     @ObservationIgnored private var isApplyingProgrammaticState: Bool = false
     @ObservationIgnored private var notebookAutoSaveTask: Task<Void, Never>?
     @ObservationIgnored private var pendingNotebookSaveSnapshot: (docID: String?, title: String, body: String, modelID: String?)?
@@ -142,12 +144,14 @@ public final class NotebookAndPresetsController {
         store: SQLiteStore,
         scheduler: ComputeScheduler,
         registry: RequestRegistry,
-        notebookSettings: DocumentSettingsController
+        notebookSettings: DocumentSettingsController,
+        localService: WorkbenchService? = nil
     ) {
         self.store = store
         self.scheduler = scheduler
         self.registry = registry
         self.notebookSettings = notebookSettings
+        self.localService = localService
     }
 
     public func configureDependencies(
@@ -566,6 +570,7 @@ public final class NotebookAndPresetsController {
 
     public func cancelNotebookGeneration() {
         guard let reqID = activeNotebookRequestID else { return }
+        activeCancellationSignal?.cancel()
         _ = registry.abort(requestID: reqID)
         if let remote = remoteBackendProvider() {
             Task { try? await remote.abortRequest(id: reqID) }
@@ -602,58 +607,6 @@ public final class NotebookAndPresetsController {
             promptContent: promptContent,
             head: head,
             prefixInjection: "",
-            tail: tail
-        )
-    }
-
-    public func summarizeNotebook() async {
-        guard !isNotebookGenerating else { return }
-        let selectedID = activeModelIDProvider()
-        let modelID = selectedID.isEmpty ? (generationModelsProvider().first?.modelID ?? "") : selectedID
-        guard !modelID.isEmpty else {
-            onStatusMessage("No generation model selected for notebook summary.")
-            return
-        }
-        let body = notebookBody
-        guard !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-
-        await streamNotebookInsertion(
-            modelID: modelID,
-            systemOverride: "You are a concise technical writer. Summarize the key points in clean bullet form.",
-            promptContent: body,
-            head: body,
-            prefixInjection: "\n\n## Summary\n",
-            tail: ""
-        )
-    }
-
-    public func analyzeNotebookSelection() async {
-        guard !isNotebookGenerating else { return }
-        let selectedID = activeModelIDProvider()
-        let modelID = selectedID.isEmpty ? (generationModelsProvider().first?.modelID ?? "") : selectedID
-        guard !modelID.isEmpty else {
-            onStatusMessage("No generation model selected for notebook analysis.")
-            return
-        }
-
-        let nsBody = notebookBody as NSString
-        let clamped = Self.clampUTF16Range(notebookSelectedRange, length: nsBody.length)
-        guard clamped.length > 0 else {
-            onStatusMessage("Select a text span in the notebook to analyze.")
-            return
-        }
-
-        let selectedSpan = nsBody.substring(with: clamped)
-        let insertionPoint = clamped.location + clamped.length
-        let head = nsBody.substring(to: insertionPoint)
-        let tail = nsBody.substring(from: insertionPoint)
-
-        await streamNotebookInsertion(
-            modelID: modelID,
-            systemOverride: "Critique the key assumptions, edge cases, and concrete improvements for the selected passage.",
-            promptContent: selectedSpan,
-            head: head,
-            prefixInjection: "\n\n## Selection Analysis\n",
             tail: tail
         )
     }
@@ -705,8 +658,15 @@ public final class NotebookAndPresetsController {
         }
 
         do {
-            let provider = try await scheduler.provider(for: modelID)
-            let isRemote = provider is RemoteHeylookProvider
+            let remote = remoteBackendProvider()
+            let backend: (any WorkbenchBackend)? = remote ?? localService
+            guard let backend else {
+                throw ProviderExecutionError.runtimeUnavailable(
+                    modelID: modelID,
+                    detail: "No WorkbenchBackend available for notebook generation."
+                )
+            }
+            let isRemote = remote != nil
             let effective = isRemote ? sparseOverlay : resolvedEffective
 
             let req = MessagesRequest(
@@ -728,33 +688,53 @@ public final class NotebookAndPresetsController {
                 thinkingBudget: isRemote ? effective.thinkingBudget : (supportsThinking ? effective.thinkingBudget : nil),
                 stopSequences: effective.stopSequences
             )
-            registry.register(requestID: reqID, conversationID: nil, modelID: modelID)
-
-            try await scheduler.withComputeLease(for: modelID) { [registry] in
-                defer {
-                    registry.finish(requestID: reqID)
+            let cancelSignal = StreamCancellationSignal()
+            activeCancellationSignal = cancelSignal
+            defer {
+                if activeCancellationSignal === cancelSignal {
+                    activeCancellationSignal = nil
                 }
-                var streamedDelta = ""
-                let stream = await provider.generate(
-                    requestID: reqID,
-                    request: req,
-                    effectiveSampling: effective,
-                    registry: registry
-                )
-                for try await chunk in stream where !chunk.text.isEmpty {
-                    streamedDelta.append(chunk.text)
-                    let combined = fixedPrefix + streamedDelta + tail
-                    let newCursor = fixedPrefixUTF16 + (streamedDelta as NSString).length
-                    await MainActor.run {
-                        workingBody = combined
-                        if self.selectedNotebookID == targetNotebookID {
-                            self.isApplyingProgrammaticState = true
-                            self.notebookBody = combined
-                            self.notebookSelectedRange = NSRange(location: newCursor, length: 0)
-                            self.isApplyingProgrammaticState = false
+            }
+
+            var streamedDelta = ""
+            var inBandError: String?
+            _ = try await backend.createMessageResponse(
+                request: req,
+                requestID: reqID,
+                cancellation: cancelSignal,
+                onSSEFrame: { [weak self] frame in
+                    guard let parsed = ChatController.parseSSEFrame(frame),
+                          let data = parsed.data.data(using: .utf8) else { return }
+                    if parsed.event == "content_block_delta",
+                       let ev = try? JSONDecoder().decode(ContentBlockDeltaSSEEvent.self, from: data),
+                       ev.delta.type != "thinking_delta" {
+                        let piece = ev.delta.text ?? ""
+                        guard !piece.isEmpty else { return }
+                        await MainActor.run {
+                            guard let self else { return }
+                            streamedDelta.append(piece)
+                            let combined = fixedPrefix + streamedDelta + tail
+                            let newCursor = fixedPrefixUTF16 + (streamedDelta as NSString).length
+                            workingBody = combined
+                            if self.selectedNotebookID == targetNotebookID {
+                                self.isApplyingProgrammaticState = true
+                                self.notebookBody = combined
+                                self.notebookSelectedRange = NSRange(location: newCursor, length: 0)
+                                self.isApplyingProgrammaticState = false
+                            }
+                        }
+                    } else if parsed.event == "error",
+                              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                              let errDict = obj["error"] as? [String: Any],
+                              let msg = errDict["message"] as? String {
+                        await MainActor.run {
+                            inBandError = msg
                         }
                     }
                 }
+            )
+            if let inBandError {
+                onStatusMessage("Notebook generation error: \(inBandError)")
             }
         } catch {
             onStatusMessage("Notebook generation error: \(error.localizedDescription)")
@@ -799,9 +779,49 @@ public final class NotebookAndPresetsController {
             onStatusMessage("Write some content in the Notebook before sending to Chat.")
             return
         }
+        let selectedID = activeModelIDProvider()
+        let model = selectedID.isEmpty ? (generationModelsProvider().first?.modelID ?? "") : selectedID
+        if let remote = remoteBackendProvider() {
+            let capturedTitle = "Notebook: \(notebookTitle)"
+            let capturedBody = notebookBody
+            let capturedSys = notebookSettings.systemPrompt
+            let capturedParams = notebookSettings.currentManualParamsForPersistence
+            let capturedPresetID = notebookSettings.appliedPresetID
+            Task { [weak self] in
+                do {
+                    let created = try await remote.createConversation(
+                        title: capturedTitle,
+                        modelID: model.isEmpty ? nil : model,
+                        systemPrompt: capturedSys,
+                        params: capturedParams,
+                        appliedPresetID: capturedPresetID
+                    )
+                    _ = try await remote.addMessage(
+                        conversationID: created.id,
+                        role: "user",
+                        content: capturedBody
+                    )
+                    await MainActor.run {
+                        guard let self else { return }
+                        let conv = ConversationRecord(
+                            id: created.id,
+                            title: created.title,
+                            systemPrompt: capturedSys,
+                            defaultModelID: model.isEmpty ? nil : model,
+                            params: capturedParams,
+                            appliedPresetID: capturedPresetID
+                        )
+                        self.onSendToChatRequested(conv)
+                    }
+                } catch {
+                    await MainActor.run {
+                        self?.onStatusMessage("Could not export notebook: \(error.localizedDescription)")
+                    }
+                }
+            }
+            return
+        }
         do {
-            let selectedID = activeModelIDProvider()
-            let model = selectedID.isEmpty ? (generationModelsProvider().first?.modelID ?? "") : selectedID
             let conv = ConversationRecord(
                 title: "Notebook: \(notebookTitle)",
                 systemPrompt: notebookSettings.systemPrompt,

@@ -47,17 +47,17 @@ public struct ChatWorkbenchSurface: View {
                 ModelLoadPanelView(viewModel: viewModel)
             }
 
-            if let switchWarning = viewModel.modelSwitchWarningMessage {
+            if let switchWarning = viewModel.chat.modelSwitchWarningMessage {
                 ModelSwitchLossBanner(
                     message: switchWarning,
-                    onConfirm: { viewModel.confirmPendingModelSwitch() },
-                    onCancel: { viewModel.cancelPendingModelSwitch() }
+                    onConfirm: { viewModel.chat.confirmPendingModelSwitch() },
+                    onCancel: { viewModel.chat.cancelPendingModelSwitch() }
                 )
             }
 
             Divider()
 
-            if viewModel.showPromptPreview {
+            if viewModel.chat.showPromptPreview {
                 ChatPromptPreviewDrawer(viewModel: viewModel)
                 Divider()
             }
@@ -68,7 +68,7 @@ public struct ChatWorkbenchSurface: View {
                         LazyVStack(alignment: .leading, spacing: 16) {
                             if visibleMessages.isEmpty
                                 && !viewModel.chat.isActivelyStreamingSelectedConversation
-                                && viewModel.chat.backgroundGeneratingConversationID != viewModel.selectedConversationID {
+                                && viewModel.chat.backgroundGeneratingConversationID != viewModel.chat.selectedConversationID {
                                 ChatEmptyWelcomeCard(viewModel: viewModel)
                                     .padding(.top, 36)
                             }
@@ -87,7 +87,7 @@ public struct ChatWorkbenchSurface: View {
                                 StreamingAssistantView(viewModel: viewModel)
                                     .id("streaming-assistant")
                             } else if let bgConvID = viewModel.chat.backgroundGeneratingConversationID,
-                                      bgConvID == viewModel.selectedConversationID {
+                                      bgConvID == viewModel.chat.selectedConversationID {
                                 BackgroundGeneratingBannerView(viewModel: viewModel)
                                     .id("streaming-background")
                             }
@@ -111,16 +111,16 @@ public struct ChatWorkbenchSurface: View {
                             proxy.scrollTo("chat-bottom", anchor: .bottom)
                         }
                     }
-                    .onChange(of: viewModel.selectedConversationID) { _, _ in
+                    .onChange(of: viewModel.chat.selectedConversationID) { _, _ in
                         followingTail = true
                         proxy.scrollTo("chat-bottom", anchor: .bottom)
                         isComposerFocused = true
                     }
-                    .onChange(of: viewModel.streamingContent) { _, _ in
+                    .onChange(of: viewModel.chat.streamingContent) { _, _ in
                         guard followingTail else { return }
                         proxy.scrollTo("chat-bottom", anchor: .bottom)
                     }
-                    .onChange(of: viewModel.streamingThinking) { _, _ in
+                    .onChange(of: viewModel.chat.streamingThinking) { _, _ in
                         guard followingTail else { return }
                         proxy.scrollTo("chat-bottom", anchor: .bottom)
                     }
@@ -169,7 +169,7 @@ public struct ChatWorkbenchSurface: View {
             }
             .dropDestination(for: URL.self) { items, _ in
                 guard !items.isEmpty else { return false }
-                viewModel.attachChatMedia(from: items)
+                viewModel.chat.attachChatMedia(from: items)
                 return true
             } isTargeted: { targeted in
                 isDropTargeted = targeted
@@ -189,7 +189,7 @@ public struct ChatWorkbenchSurface: View {
             allowsMultipleSelection: true
         ) { result in
             if case .success(let urls) = result {
-                viewModel.attachChatMedia(from: urls)
+                viewModel.chat.attachChatMedia(from: urls)
             }
         }
         .sheet(isPresented: $showSystemPromptSheet) {
@@ -223,7 +223,7 @@ private struct BackgroundGeneratingBannerView: View {
             }
             Spacer()
             Button("Stop", role: .destructive) {
-                viewModel.cancelGeneration()
+                viewModel.chat.cancelGeneration()
             }
             .buttonStyle(.borderedProminent)
             .tint(.red)
@@ -274,7 +274,7 @@ private struct ChatEngineReadoutBar: View {
 
     private var groupedModelsByProvider: [(provider: EngineProviderKind, models: [EngineDescription])] {
         let order: [EngineProviderKind] = [.mlx, .coreai, .gguf, .remote]
-        let grouped = Dictionary(grouping: viewModel.generationModels, by: \.provider)
+        let grouped = Dictionary(grouping: viewModel.modelsPerf.generationModels, by: \.provider)
         return order.compactMap { kind in
             guard let list = grouped[kind], !list.isEmpty else { return nil }
             return (kind, list)
@@ -282,7 +282,7 @@ private struct ChatEngineReadoutBar: View {
     }
 
     private var systemPromptChipDisplay: (label: String, isEmpty: Bool, isModified: Bool, tooltip: String) {
-        let trimmed = viewModel.draftSystemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = viewModel.chat.draftSystemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         let settings = viewModel.chatSettings
         let stamped = settings.stampedPreset
         let presetPrompt = stamped?.systemPrompt ?? ""
@@ -298,7 +298,7 @@ private struct ChatEngineReadoutBar: View {
                 isModified = false
             }
         } else if let stamped, presetOwnsPrompt {
-            if viewModel.draftSystemPrompt == presetPrompt {
+            if viewModel.chat.draftSystemPrompt == presetPrompt {
                 label = "System prompt: \(stamped.name)"
                 isModified = false
             } else {
@@ -329,14 +329,14 @@ private struct ChatEngineReadoutBar: View {
     }
 
     private var compactPhoneBar: some View {
-        let active = viewModel.activeModelDescription
-        let resolved = viewModel.currentResolvedSamplers
+        let active = viewModel.modelsPerf.activeModelDescription
+        let resolved = viewModel.activeDocumentSettings.currentResolvedSamplers
         let ctxK = max(1, (viewModel.chat.activeModelRunningContext ?? active?.contextSize.value ?? 4096) / 1024)
         let tempText = resolved.effective.temperature.map { String(format: "T %.2g", $0) } ?? "T def"
-        let presetPart = viewModel.selectedPresetName.map { viewModel.isPresetModified ? "\($0)*" : $0 } ?? "Defaults"
+        let presetPart = viewModel.activeDocumentSettings.selectedPresetName.map { viewModel.activeDocumentSettings.isPresetModified ? "\($0)*" : $0 } ?? "Defaults"
         let sysPart = systemPromptChipDisplay.isEmpty ? "No sys" : "Sys"
         let summaryParts = [
-            active?.modelID ?? (viewModel.selectedModelID.isEmpty ? "No model" : viewModel.selectedModelID),
+            active?.modelID ?? (viewModel.modelsPerf.selectedModelID.isEmpty ? "No model" : viewModel.modelsPerf.selectedModelID),
             "\(ctxK)k",
             tempText,
             presetPart,
@@ -375,7 +375,7 @@ private struct ChatEngineReadoutBar: View {
             HStack(spacing: 8) {
                 modelSelectorMenu
 
-                if let active = viewModel.activeModelDescription {
+                if let active = viewModel.modelsPerf.activeModelDescription {
                     loadPanelButton(for: active)
 
                     let ctxK = max(1, (viewModel.chat.activeModelRunningContext ?? active.contextSize.value) / 1024)
@@ -415,11 +415,11 @@ private struct ChatEngineReadoutBar: View {
                 ForEach(groupedModelsByProvider, id: \.provider) { section in
                     Section(section.provider.displayName) {
                         ForEach(section.models, id: \.modelID) { model in
-                            let isLoading = viewModel.loadingModelIDs.contains(model.modelID)
+                            let isLoading = viewModel.modelsPerf.loadingModelIDs.contains(model.modelID)
                             let bullet = isLoading ? "◐" : (model.isLoaded ? "●" : "○")
-                            let selectedMark = (model.modelID == viewModel.selectedModelID) ? " ✓" : ""
+                            let selectedMark = (model.modelID == viewModel.modelsPerf.selectedModelID) ? " ✓" : ""
                             Button {
-                                viewModel.selectGenerationModel(model.modelID)
+                                viewModel.chat.selectGenerationModel(model.modelID)
                             } label: {
                                 Text("\(bullet) \(model.modelID)\(selectedMark)")
                             }
@@ -428,13 +428,13 @@ private struct ChatEngineReadoutBar: View {
                 }
             }
         } label: {
-            let active = viewModel.activeModelDescription
-            let isLoading = active.map { viewModel.loadingModelIDs.contains($0.modelID) } ?? false
+            let active = viewModel.modelsPerf.activeModelDescription
+            let isLoading = active.map { viewModel.modelsPerf.loadingModelIDs.contains($0.modelID) } ?? false
             HStack(spacing: 6) {
                 Text(isLoading ? "◐" : (active?.isLoaded == true ? "●" : "○"))
                     .font(.system(size: 10, weight: .bold))
                     .foregroundStyle(statusDotColor(for: active))
-                Text(active?.modelID ?? (viewModel.selectedModelID.isEmpty ? "Select model…" : viewModel.selectedModelID))
+                Text(active?.modelID ?? (viewModel.modelsPerf.selectedModelID.isEmpty ? "Select model…" : viewModel.modelsPerf.selectedModelID))
                     .font(.caption.weight(.semibold))
                     .lineLimit(1)
                 if let active {
@@ -460,7 +460,7 @@ private struct ChatEngineReadoutBar: View {
     @ViewBuilder
     private func loadPanelButton(for active: EngineDescription) -> some View {
         let needsReload = viewModel.chat.canReloadActiveModel
-        let isLoading = viewModel.chat.isLoadingPanelModel || viewModel.loadingModelIDs.contains(active.modelID)
+        let isLoading = viewModel.chat.isLoadingPanelModel || viewModel.modelsPerf.loadingModelIDs.contains(active.modelID)
         let labelText = isLoading ? "Loading…" : (!active.isLoaded ? "Load" : (needsReload ? "Reload" : "Loaded"))
         let fillColor: Color = !active.isLoaded
             ? Color.green.opacity(contrast.chipFillOpacity)
@@ -497,26 +497,26 @@ private struct ChatEngineReadoutBar: View {
 
     @ViewBuilder
     private var appliedPresetChip: some View {
-        if let presetName = viewModel.selectedPresetName {
+        if let presetName = viewModel.activeDocumentSettings.selectedPresetName {
             Button {
                 viewModel.showInspector = true
             } label: {
                 HStack(spacing: 4) {
                     Image(systemName: "dial.medium")
                         .font(.system(size: 10))
-                    Text(viewModel.isPresetModified ? "\(presetName) (modified)" : presetName)
+                    Text(viewModel.activeDocumentSettings.isPresetModified ? "\(presetName) (modified)" : presetName)
                         .font(.system(size: 11, weight: .medium))
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 3)
                 .background(
                     Capsule().fill(
-                        viewModel.isPresetModified
+                        viewModel.activeDocumentSettings.isPresetModified
                             ? Color.orange.opacity(contrast.chipFillOpacity)
                             : Color.indigo.opacity(contrast.chipFillOpacity)
                     )
                 )
-                .foregroundStyle(viewModel.isPresetModified ? .orange : .indigo)
+                .foregroundStyle(viewModel.activeDocumentSettings.isPresetModified ? .orange : .indigo)
             }
             .buttonStyle(.plain)
             .help("Active preset (click to view preset drift and inspector)")
@@ -525,11 +525,11 @@ private struct ChatEngineReadoutBar: View {
 
     @ViewBuilder
     private var responseFormatBadge: some View {
-        if viewModel.responseFormatMode != .text {
+        if viewModel.chat.responseFormatMode != .text {
             HStack(spacing: 4) {
                 Image(systemName: "curlybraces")
                     .font(.system(size: 10))
-                Text(viewModel.responseFormatMode.label)
+                Text(viewModel.chat.responseFormatMode.label)
                     .font(.system(size: 11, weight: .semibold))
             }
             .padding(.horizontal, 8)
@@ -582,20 +582,20 @@ private struct ChatEngineReadoutBar: View {
 
     private var promptPreviewToggleButton: some View {
         Button {
-            viewModel.showPromptPreview.toggle()
+            viewModel.chat.showPromptPreview.toggle()
         } label: {
-            Label("Prompt", systemImage: viewModel.showPromptPreview ? "eye.fill" : "eye")
+            Label("Prompt", systemImage: viewModel.chat.showPromptPreview ? "eye.fill" : "eye")
                 .font(.caption)
         }
         .buttonStyle(.bordered)
-        .tint(viewModel.showPromptPreview ? .accentColor : nil)
+        .tint(viewModel.chat.showPromptPreview ? .accentColor : nil)
         .controlSize(.small)
         .help("Inspect exact Jinja-rendered prompt & special tokens")
     }
 
     private func statusDotColor(for active: EngineDescription?) -> Color {
         guard let active else { return .secondary }
-        if viewModel.loadingModelIDs.contains(active.modelID) || viewModel.chat.isLoadingPanelModel {
+        if viewModel.modelsPerf.loadingModelIDs.contains(active.modelID) || viewModel.chat.isLoadingPanelModel {
             return .orange
         }
         return active.isLoaded ? .green : .secondary.opacity(0.6)
@@ -613,9 +613,9 @@ private struct ModelLoadPanelView: View {
     }
 
     var body: some View {
-        let active = viewModel.activeModelDescription
+        let active = viewModel.modelsPerf.activeModelDescription
         let isLoaded = viewModel.chat.activeAdminRow?.loaded ?? active?.isLoaded ?? false
-        let isLoading = viewModel.chat.isLoadingPanelModel || (active.map { viewModel.loadingModelIDs.contains($0.modelID) } ?? false)
+        let isLoading = viewModel.chat.isLoadingPanelModel || (active.map { viewModel.modelsPerf.loadingModelIDs.contains($0.modelID) } ?? false)
         let ceiling = max(512, viewModel.chat.activeModelContextCeiling)
         let steps = viewModel.chat.activeModelContextStepChoices
 
@@ -758,7 +758,7 @@ private struct ModelLoadPanelView: View {
                     if let active {
                         Button("Unload") {
                             Task {
-                                await viewModel.toggleModelLoaded(active)
+                                await viewModel.modelsPerf.toggleModelLoaded(active)
                                 await viewModel.chat.refreshActiveAdminModel(resetDrafts: true)
                             }
                         }
@@ -789,6 +789,7 @@ private struct CompactChatControlsSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
+        @Bindable var chat = viewModel.chat
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
@@ -799,11 +800,11 @@ private struct CompactChatControlsSheet: View {
                         Picker(
                             "Model",
                             selection: Binding(
-                                get: { viewModel.selectedModelID },
-                                set: { viewModel.selectGenerationModel($0) }
+                                get: { viewModel.modelsPerf.selectedModelID },
+                                set: { viewModel.chat.selectGenerationModel($0) }
                             )
                         ) {
-                            ForEach(viewModel.generationModels, id: \.modelID) { model in
+                            ForEach(viewModel.modelsPerf.generationModels, id: \.modelID) { model in
                                 let dot = model.isLoaded ? "●" : "○"
                                 Text("\(dot) \(model.modelID) (\(model.provider.displayName))").tag(model.modelID)
                             }
@@ -825,10 +826,10 @@ private struct CompactChatControlsSheet: View {
                         .buttonStyle(.bordered)
 
                         Button {
-                            viewModel.showPromptPreview.toggle()
+                            viewModel.chat.showPromptPreview.toggle()
                             dismiss()
                         } label: {
-                            Label(viewModel.showPromptPreview ? "Hide Preview" : "Prompt Preview", systemImage: "eye")
+                            Label(viewModel.chat.showPromptPreview ? "Hide Preview" : "Prompt Preview", systemImage: "eye")
                                 .frame(maxWidth: .infinity, minHeight: 44)
                         }
                         .buttonStyle(.bordered)
@@ -859,28 +860,28 @@ private struct ChatPromptPreviewDrawer: View {
                 Label("RENDERED PROMPT PREVIEW", systemImage: "curlybraces.square")
                     .font(.system(size: 10, weight: .bold))
                     .foregroundStyle(.secondary)
-                if viewModel.isRenderingPromptPreview {
+                if viewModel.chat.isRenderingPromptPreview {
                     ProgressView()
                         .controlSize(.mini)
                 }
-                if !viewModel.promptPreviewSource.isEmpty {
-                    Text("• \(viewModel.promptPreviewSource)")
+                if !viewModel.chat.promptPreviewSource.isEmpty {
+                    Text("• \(viewModel.chat.promptPreviewSource)")
                         .font(.system(size: 10, design: .monospaced))
                         .foregroundStyle(.tertiary)
                 }
                 Spacer()
-                if !viewModel.promptPreviewMarkers.isEmpty {
-                    Text("\(viewModel.promptPreviewMarkers.count) special markers •")
+                if !viewModel.chat.promptPreviewMarkers.isEmpty {
+                    Text("\(viewModel.chat.promptPreviewMarkers.count) special markers •")
                         .font(.system(size: 10, design: .monospaced))
                         .foregroundStyle(.purple)
                 }
-                Text("\(viewModel.promptPreviewText.count) chars")
+                Text("\(viewModel.chat.promptPreviewText.count) chars")
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundStyle(.secondary)
             }
 
-            if !viewModel.promptPreviewMarkers.isEmpty {
-                let uniqueTokens = Array(Set(viewModel.promptPreviewMarkers.map(\.token))).sorted()
+            if !viewModel.chat.promptPreviewMarkers.isEmpty {
+                let uniqueTokens = Array(Set(viewModel.chat.promptPreviewMarkers.map(\.token))).sorted()
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 5) {
                         ForEach(uniqueTokens, id: \.self) { token in
@@ -896,7 +897,7 @@ private struct ChatPromptPreviewDrawer: View {
             }
 
             ScrollView {
-                Text(highlightSpecialTokens(viewModel.promptPreviewText, markers: viewModel.promptPreviewMarkers))
+                Text(highlightSpecialTokens(viewModel.chat.promptPreviewText, markers: viewModel.chat.promptPreviewMarkers))
                     .font(.system(size: 11.5, design: .monospaced))
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -954,10 +955,10 @@ private struct ChatEmptyWelcomeCard: View {
 
             HStack(spacing: 10) {
                 QuickPromptChip("Explain Swift 6 actor isolation with code examples") { prompt in
-                    viewModel.draftPrompt = prompt
+                    viewModel.chat.draftPrompt = prompt
                 }
                 QuickPromptChip("Compare Matryoshka 256d vs 768d cosine search") { prompt in
-                    viewModel.draftPrompt = prompt
+                    viewModel.chat.draftPrompt = prompt
                 }
             }
         }
@@ -1101,9 +1102,9 @@ private struct MessageBubbleView: View {
     }
 
     private var isUser: Bool { message.role == "user" }
-    private var isEditing: Bool { viewModel.editingMessageID == message.id }
+    private var isEditing: Bool { viewModel.chat.editingMessageID == message.id }
     private var turnAttachments: [StagedChatAttachment] {
-        viewModel.messageAttachmentsByID[message.id] ?? []
+        viewModel.chat.messageAttachmentsByID[message.id] ?? []
     }
 
     private var peakMemoryGB: Double? {
@@ -1119,7 +1120,8 @@ private struct MessageBubbleView: View {
     }
 
     var body: some View {
-        let isGenerating = viewModel.chat.isSelectedConversationGenerating
+        @Bindable var chat = viewModel.chat
+        let isGenerating = chat.isSelectedConversationGenerating
         let canContinueUserTurn = viewModel.chat.canContinueEditedUserTurn
         let continueDisabledForGGUF = isUser && !canContinueUserTurn
 
@@ -1170,7 +1172,7 @@ private struct MessageBubbleView: View {
                 }
             }
 
-            if let omittedNote = viewModel.omittedMediaNote(for: message.id) {
+            if let omittedNote = viewModel.chat.omittedMediaNote(for: message.id) {
                 HStack(spacing: 4) {
                     Image(systemName: "eye.slash")
                         .font(.system(size: 10))
@@ -1192,12 +1194,12 @@ private struct MessageBubbleView: View {
                 let editList = viewModel.chat.editingAttachments
 
                 VStack(alignment: .leading, spacing: 8) {
-                    if !isUser && (message.thinking != nil || viewModel.activeModelSupportsThinking) {
+                    if !isUser && (message.thinking != nil || viewModel.activeDocumentSettings.activeModelSupportsThinking) {
                         VStack(alignment: .leading, spacing: 4) {
                             Label("Thinking Trace (optional)", systemImage: "brain")
                                 .font(.caption2.weight(.semibold))
                                 .foregroundStyle(.purple)
-                            TextEditor(text: $viewModel.editingThinking)
+                            TextEditor(text: $chat.editingThinking)
                                 .font(.system(size: 12, design: .monospaced))
                                 .frame(minHeight: 64, maxHeight: 150)
                                 .padding(6)
@@ -1214,7 +1216,7 @@ private struct MessageBubbleView: View {
                                 .font(.caption2.weight(.semibold))
                                 .foregroundStyle(.secondary)
                         }
-                        TextEditor(text: $viewModel.editingContent)
+                        TextEditor(text: $chat.editingContent)
                             .font(.body)
                             .frame(minHeight: 84, maxHeight: 260)
                             .padding(6)
@@ -1349,7 +1351,7 @@ private struct MessageBubbleView: View {
 
                     HStack(spacing: 8) {
                         Button("Cancel") {
-                            viewModel.cancelEditingMessage()
+                            viewModel.chat.cancelEditingMessage()
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
@@ -1366,14 +1368,14 @@ private struct MessageBubbleView: View {
                         Spacer()
 
                         Button("Save") {
-                            viewModel.saveEditedMessageInPlace(message)
+                            viewModel.chat.saveEditedMessageInPlace(message)
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                         .help("Save edits in place without deleting subsequent turns")
 
                         Button("Save & Continue") {
-                            Task { await viewModel.saveAndContinueEditedMessage(message) }
+                            Task { await viewModel.chat.saveAndContinueEditedMessage(message) }
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
@@ -1385,7 +1387,7 @@ private struct MessageBubbleView: View {
                         )
 
                         Button("Save & Regenerate") {
-                            Task { await viewModel.saveAndRegenerateEditedMessage(message) }
+                            Task { await viewModel.chat.saveAndRegenerateEditedMessage(message) }
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
@@ -1504,7 +1506,7 @@ private struct MessageBubbleView: View {
                         .foregroundStyle(didCopyTurn ? .green : .secondary)
 
                         Button {
-                            viewModel.beginEditingMessage(message)
+                            viewModel.chat.beginEditingMessage(message)
                         } label: {
                             Label("Edit", systemImage: "pencil")
                                 .font(.caption2)
@@ -1515,7 +1517,7 @@ private struct MessageBubbleView: View {
                         .disabled(isGenerating)
 
                         Button {
-                            viewModel.cloneConversation(
+                            viewModel.chat.cloneConversation(
                                 id: message.conversationID,
                                 upToPosition: message.position
                             )
@@ -1540,7 +1542,7 @@ private struct MessageBubbleView: View {
                             .foregroundStyle(.secondary)
 
                             Button {
-                                Task { await viewModel.regenerateAssistantMessage(message) }
+                                Task { await viewModel.chat.regenerateAssistantMessage(message) }
                             } label: {
                                 Label("Regenerate", systemImage: "arrow.clockwise")
                                     .font(.caption2)
@@ -1552,7 +1554,7 @@ private struct MessageBubbleView: View {
 
                             if isLatestAssistant {
                                 Button {
-                                    Task { await viewModel.continueAssistantMessage(message) }
+                                    Task { await viewModel.chat.continueAssistantMessage(message) }
                                 } label: {
                                     Label("Continue", systemImage: "text.append")
                                         .font(.caption2)
@@ -1690,18 +1692,18 @@ private struct StreamingAssistantView: View {
             HStack(spacing: 8) {
                 ProgressView()
                     .controlSize(.small)
-                Text(viewModel.selectedModelID)
+                Text(viewModel.modelsPerf.selectedModelID)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
 
-                if viewModel.streamingTPS > 0 {
-                    Text(String(format: "%.1f tok/s • %d tok", viewModel.streamingTPS, viewModel.streamingTokens))
+                if viewModel.chat.streamingTPS > 0 {
+                    Text(String(format: "%.1f tok/s • %d tok", viewModel.chat.streamingTPS, viewModel.chat.streamingTokens))
                         .font(.system(size: 10, design: .monospaced))
                         .foregroundStyle(.secondary)
                 }
             }
 
-            if prefillTotal > 0 && viewModel.streamingThinking.isEmpty && viewModel.streamingContent.isEmpty {
+            if prefillTotal > 0 && viewModel.chat.streamingThinking.isEmpty && viewModel.chat.streamingContent.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
                     ProgressView(value: Double(min(prefillProcessed, prefillTotal)), total: Double(prefillTotal))
                         .progressViewStyle(.linear)
@@ -1720,8 +1722,8 @@ private struct StreamingAssistantView: View {
                     RoundedRectangle(cornerRadius: 8)
                         .strokeBorder(contrast.subtleBorderColor(.secondary), lineWidth: contrast.borderWidth)
                 }
-            } else if let statusLine = viewModel.streamStatusLine,
-                      viewModel.streamingThinking.isEmpty && viewModel.streamingContent.isEmpty {
+            } else if let statusLine = viewModel.chat.streamStatusLine,
+                      viewModel.chat.streamingThinking.isEmpty && viewModel.chat.streamingContent.isEmpty {
                 HStack(spacing: 6) {
                     Image(systemName: "hourglass")
                         .font(.caption2)
@@ -1735,23 +1737,23 @@ private struct StreamingAssistantView: View {
                 .background(RoundedRectangle(cornerRadius: 8).fill(Color.secondary.opacity(contrast.isIncreased ? 0.14 : 0.07)))
             }
 
-            if !viewModel.streamingThinking.isEmpty {
-                let canEnd = viewModel.isGenerating
-                    && viewModel.streamingContent.isEmpty
+            if !viewModel.chat.streamingThinking.isEmpty {
+                let canEnd = viewModel.chat.isGenerating
+                    && viewModel.chat.streamingContent.isEmpty
                     && viewModel.chat.activeModelCanEndThinking
                 ThinkingTraceCardView(
-                    thinkingText: viewModel.streamingThinking,
-                    isStreaming: viewModel.streamingContent.isEmpty,
+                    thinkingText: viewModel.chat.streamingThinking,
+                    isStreaming: viewModel.chat.streamingContent.isEmpty,
                     canEndThinking: canEnd,
-                    isEndingThinking: viewModel.isEndingThinking,
-                    onEndThinking: { viewModel.endThinkingNow() },
+                    isEndingThinking: viewModel.chat.isEndingThinking,
+                    onEndThinking: { viewModel.chat.endThinkingNow() },
                     isExpanded: $isThinkingExpanded
                 )
                 .frame(maxWidth: 760, alignment: .leading)
             }
 
-            if !viewModel.streamingContent.isEmpty {
-                MarkdownMessageView(text: viewModel.streamingContent, isStreaming: true)
+            if !viewModel.chat.streamingContent.isEmpty {
+                MarkdownMessageView(text: viewModel.chat.streamingContent, isStreaming: true)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)
                     .background(
@@ -1777,31 +1779,32 @@ private struct ChatComposerBar: View {
     private var contrast: AdaptiveContrastStyle { AdaptiveContrastStyle(colorSchemeContrast) }
 
     var body: some View {
-        let capabilityWarning = viewModel.chatAttachmentCapabilityWarning
-        let schemaError = viewModel.responseFormatValidationError
-        let hasPendingSwitch = viewModel.pendingModelSwitchTargetID != nil
-        let isGenerating = viewModel.isGenerating || viewModel.chat.isSelectedConversationGenerating
-        let canSend = (!viewModel.draftPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || !viewModel.stagedAttachments.isEmpty)
+        @Bindable var chat = viewModel.chat
+        let capabilityWarning = chat.chatAttachmentCapabilityWarning
+        let schemaError = viewModel.chat.responseFormatValidationError
+        let hasPendingSwitch = viewModel.chat.pendingModelSwitchTargetID != nil
+        let isGenerating = viewModel.chat.isGenerating || viewModel.chat.isSelectedConversationGenerating
+        let canSend = (!viewModel.chat.draftPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !viewModel.chat.stagedAttachments.isEmpty)
             && (capabilityWarning == nil || hasPendingSwitch)
             && schemaError == nil
             && !isGenerating
         let touchSize: CGFloat = isCompact ? 44 : 30
 
         VStack(alignment: .leading, spacing: 6) {
-            if !viewModel.stagedAttachments.isEmpty {
+            if !viewModel.chat.stagedAttachments.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
-                        ForEach(viewModel.stagedAttachments) { att in
+                        ForEach(viewModel.chat.stagedAttachments) { att in
                             StagedComposerAttachmentPill(
                                 attachment: att,
                                 serverPlan: viewModel.chat.stagedImagePlansByID[att.id],
-                                onToggleShrink: { viewModel.toggleAttachmentShrink(id: att.id) },
-                                onRemove: { viewModel.removeDraftAttachment(id: att.id) }
+                                onToggleShrink: { viewModel.chat.toggleAttachmentShrink(id: att.id) },
+                                onRemove: { viewModel.chat.removeDraftAttachment(id: att.id) }
                             )
                         }
 
-                        let totalImgTokens = viewModel.totalStagedImageTokens
+                        let totalImgTokens = viewModel.chat.totalStagedImageTokens
                         if viewModel.chat.hasExactTotalStagedImageTokens && totalImgTokens > 0 {
                             Text("Σ \(totalImgTokens) img tok")
                                 .font(.system(size: 10, weight: .semibold, design: .monospaced))
@@ -1816,11 +1819,11 @@ private struct ChatComposerBar: View {
                 }
             }
 
-            if viewModel.lastDroppedMediaCount > 0 {
+            if viewModel.chat.lastDroppedMediaCount > 0 {
                 HStack(spacing: 6) {
                     Image(systemName: "eye.slash.fill")
                         .foregroundStyle(.orange)
-                    Text("\(viewModel.lastDroppedMediaCount) historical attachment(s) omitted in last turn due to single-turn media capability.")
+                    Text("\(viewModel.chat.lastDroppedMediaCount) historical attachment(s) omitted in last turn due to single-turn media capability.")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
@@ -1846,16 +1849,16 @@ private struct ChatComposerBar: View {
                 }
             }
 
-            if viewModel.isRecordingVoice {
+            if viewModel.chat.isRecordingVoice {
                 HStack(spacing: 6) {
                     Image(systemName: "waveform.circle.fill")
                         .foregroundStyle(.red)
-                    Text("Recording 16 kHz mono — \(viewModel.activeASRBackendLabel)")
+                    Text("Recording 16 kHz mono — \(viewModel.chat.activeASRBackendLabel)")
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(.red)
                     Spacer()
                     Button("Stop") {
-                        viewModel.toggleVoiceRecording()
+                        chat.toggleVoiceRecording()
                     }
                     .buttonStyle(.borderless)
                     .font(.caption2.weight(.semibold))
@@ -1866,7 +1869,7 @@ private struct ChatComposerBar: View {
                     RoundedRectangle(cornerRadius: 7)
                         .fill(Color.red.opacity(0.10))
                 )
-            } else if let voiceResult = viewModel.lastVoiceTranscription, !voiceResult.text.isEmpty {
+            } else if let voiceResult = viewModel.chat.lastVoiceTranscription, !voiceResult.text.isEmpty {
                 HStack(spacing: 6) {
                     Image(systemName: "waveform.badge.magnifyingglass")
                         .foregroundStyle(.teal)
@@ -1883,7 +1886,7 @@ private struct ChatComposerBar: View {
                     .foregroundStyle(.secondary)
                     Spacer()
                     Button {
-                        viewModel.lastVoiceTranscription = nil
+                        viewModel.chat.lastVoiceTranscription = nil
                     } label: {
                         Image(systemName: "xmark")
                             .font(.system(size: 9, weight: .bold))
@@ -1911,14 +1914,14 @@ private struct ChatComposerBar: View {
                 .buttonStyle(.bordered)
                 .help("Attach Image or Audio File (max 8 images / 2 audio)")
 
-                if viewModel.activeModelSupportsThinking && viewModel.activeModelCanDisableThinking {
-                    let thinkOn = viewModel.effectiveThinkingEnabled
+                if viewModel.activeDocumentSettings.activeModelSupportsThinking && viewModel.activeDocumentSettings.activeModelCanDisableThinking {
+                    let thinkOn = viewModel.activeDocumentSettings.effectiveThinkingEnabled
                     Button {
                         if thinkOn {
-                            viewModel.thinkingEnabledOverride = false
-                            viewModel.thinkingDepthOverride = nil
+                            viewModel.activeDocumentSettings.thinkingEnabledOverride = false
+                            viewModel.activeDocumentSettings.thinkingDepthOverride = nil
                         } else {
-                            viewModel.thinkingEnabledOverride = true
+                            viewModel.activeDocumentSettings.thinkingEnabledOverride = true
                         }
                     } label: {
                         Image(systemName: thinkOn ? "brain.filled.head.profile" : "brain.head.profile")
@@ -1933,7 +1936,7 @@ private struct ChatComposerBar: View {
 
                 #if os(macOS)
                 Button {
-                    if !viewModel.pasteAttachmentFromClipboard() {
+                    if !viewModel.chat.pasteAttachmentFromClipboard() {
                         viewModel.statusBanner = "Clipboard does not contain a compatible image or media file."
                     }
                 } label: {
@@ -1960,53 +1963,53 @@ private struct ChatComposerBar: View {
                 }
                 #endif
 
-                if viewModel.isVoiceASRConfigured {
+                if FeatureFlags.enableExperimentalASR && viewModel.chat.isVoiceASRConfigured {
                     Button {
                         #if os(macOS)
                         let optionHeld = NSEvent.modifierFlags.contains(.option)
-                        viewModel.toggleVoiceRecording(autoSendOnStop: optionHeld ? true : nil)
+                        chat.toggleVoiceRecording(autoSendOnStop: optionHeld ? true : nil)
                         #else
-                        viewModel.toggleVoiceRecording()
+                        chat.toggleVoiceRecording()
                         #endif
                     } label: {
-                        Image(systemName: viewModel.isRecordingVoice ? "waveform.circle.fill" : (viewModel.autoSendVoiceTurn ? "mic.badge.plus" : "mic"))
+                        Image(systemName: chat.isRecordingVoice ? "waveform.circle.fill" : (chat.autoSendVoiceTurn ? "mic.badge.plus" : "mic"))
                             .font(.system(size: 15, weight: .medium))
-                            .foregroundStyle(viewModel.isRecordingVoice ? .red : .primary)
+                            .foregroundStyle(chat.isRecordingVoice ? .red : .primary)
                             .frame(minWidth: touchSize - 10, minHeight: touchSize - 10)
                     }
                     .buttonStyle(.bordered)
                     .contextMenu {
-                        Toggle("Hands-Free Auto-Send on Stop", isOn: $viewModel.autoSendVoiceTurn)
-                        if !viewModel.availableASRModels.isEmpty {
+                        Toggle("Hands-Free Auto-Send on Stop", isOn: $chat.autoSendVoiceTurn)
+                        if !viewModel.chat.availableASRModels.isEmpty {
                             Divider()
                             Button {
-                                viewModel.selectedASRModelID = nil
+                                viewModel.chat.selectedASRModelID = nil
                             } label: {
                                 Label(
-                                    "Automatic (\(viewModel.activeASRBackendLabel))",
-                                    systemImage: viewModel.selectedASRModelID == nil ? "checkmark" : "waveform"
+                                    "Automatic (\(viewModel.chat.activeASRBackendLabel))",
+                                    systemImage: viewModel.chat.selectedASRModelID == nil ? "checkmark" : "waveform"
                                 )
                             }
-                            ForEach(viewModel.availableASRModels, id: \.modelID) { asrModel in
+                            ForEach(viewModel.chat.availableASRModels, id: \.modelID) { asrModel in
                                 Button {
-                                    viewModel.selectedASRModelID = asrModel.modelID
+                                    viewModel.chat.selectedASRModelID = asrModel.modelID
                                 } label: {
                                     Label(
                                         asrModel.modelID,
-                                        systemImage: viewModel.selectedASRModelID == asrModel.modelID ? "checkmark" : "cpu"
+                                        systemImage: viewModel.chat.selectedASRModelID == asrModel.modelID ? "checkmark" : "cpu"
                                     )
                                 }
                             }
                         }
                     }
                     .help(
-                        viewModel.isRecordingVoice
+                        viewModel.chat.isRecordingVoice
                             ? "Stop Recording & Transcribe"
-                            : "Dictate Voice Input — \(viewModel.activeASRBackendLabel) (⌥-click or right-click for Hands-Free Auto-Send)"
+                            : "Dictate Voice Input — \(viewModel.chat.activeASRBackendLabel) (⌥-click or right-click for Hands-Free Auto-Send)"
                     )
                 }
 
-                TextField("Message \(viewModel.selectedModelID.isEmpty ? "model" : viewModel.selectedModelID)… (Shift+Return for newline, ⌘Return or Return to send)", text: $viewModel.draftPrompt, axis: .vertical)
+                TextField("Message \(viewModel.modelsPerf.selectedModelID.isEmpty ? "model" : viewModel.modelsPerf.selectedModelID)… (Shift+Return for newline, ⌘Return or Return to send)", text: $chat.draftPrompt, axis: .vertical)
                     .textFieldStyle(.plain)
                     .focused(isComposerFocused)
                     .lineLimit(1...8)
@@ -2022,12 +2025,12 @@ private struct ChatComposerBar: View {
                     }
                     .onSubmit {
                         guard canSend else { return }
-                        Task { await viewModel.sendChatPrompt() }
+                        Task { await viewModel.chat.sendChatPrompt() }
                     }
 
                 if isGenerating {
                     Button(role: .destructive) {
-                        viewModel.cancelGeneration()
+                        viewModel.chat.cancelGeneration()
                     } label: {
                         Label("Stop", systemImage: "stop.fill")
                             .frame(minHeight: isCompact ? 34 : nil)
@@ -2037,7 +2040,7 @@ private struct ChatComposerBar: View {
                     .help("Cancel active generation (Esc)")
                 } else {
                     Button {
-                        Task { await viewModel.sendChatPrompt() }
+                        Task { await viewModel.chat.sendChatPrompt() }
                     } label: {
                         Label("Send", systemImage: "arrow.up.circle.fill")
                             .frame(minHeight: isCompact ? 34 : nil)
@@ -2158,6 +2161,7 @@ private struct SystemPromptEditorSheet: View {
     @State private var isClearArmed: Bool = false
 
     var body: some View {
+        @Bindable var chat = viewModel.chat
         NavigationStack {
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
@@ -2165,10 +2169,10 @@ private struct SystemPromptEditorSheet: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer()
-                    if !viewModel.draftSystemPrompt.isEmpty {
+                    if !viewModel.chat.draftSystemPrompt.isEmpty {
                         Button(isClearArmed ? "Clear prompt?" : "Clear", role: isClearArmed ? .destructive : nil) {
                             if isClearArmed {
-                                viewModel.draftSystemPrompt = ""
+                                viewModel.chat.draftSystemPrompt = ""
                                 isClearArmed = false
                             } else {
                                 isClearArmed = true
@@ -2180,7 +2184,7 @@ private struct SystemPromptEditorSheet: View {
                     }
                 }
 
-                TextEditor(text: $viewModel.draftSystemPrompt)
+                TextEditor(text: $chat.draftSystemPrompt)
                     .font(.system(size: 13, design: .monospaced))
                     .focused($isEditorFocused)
                     .frame(minHeight: 180)
@@ -2189,7 +2193,7 @@ private struct SystemPromptEditorSheet: View {
                         RoundedRectangle(cornerRadius: 8)
                             .fill(Color.secondary.opacity(0.08))
                     )
-                    .onChange(of: viewModel.draftSystemPrompt) { _, _ in
+                    .onChange(of: viewModel.chat.draftSystemPrompt) { _, _ in
                         isClearArmed = false
                     }
             }
@@ -2198,7 +2202,7 @@ private struct SystemPromptEditorSheet: View {
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") {
-                        viewModel.flushSystemPromptSave()
+                        viewModel.chatSettings.flushPendingPromptSave()
                         dismiss()
                     }
                 }
@@ -2234,9 +2238,11 @@ public struct LoadAndSamplerInspectorView: View {
 
     public var body: some View {
         @Bindable var settings = viewModel.activeDocumentSettings
+        @Bindable var chat = viewModel.chat
+        @Bindable var notebookPresets = viewModel.notebookPresets
         let resolved = settings.currentResolvedSamplers
         let drift = settings.driftReport()
-        let activeModel = viewModel.activeModelDescription
+        let activeModel = viewModel.modelsPerf.activeModelDescription
         let adminThinking = viewModel.chat.activeAdminRow?.engine.thinking
         let controls = activeModel?.thinkingControls
 
@@ -2351,14 +2357,14 @@ public struct LoadAndSamplerInspectorView: View {
                                 isOverwriteArmed = false
                                 if newVal == "__none__" {
                                     settings.clearPresetSelection()
-                                } else if let p = viewModel.presets.first(where: { $0.name == newVal }) {
+                                } else if let p = viewModel.notebookPresets.presets.first(where: { $0.name == newVal }) {
                                     _ = settings.applyPreset(p)
                                 }
                             }
                         )
                     ) {
                         Text("Model Defaults (No Preset)").tag("__none__")
-                        ForEach(viewModel.presets) { preset in
+                        ForEach(viewModel.notebookPresets.presets) { preset in
                             Text(preset.name).tag(preset.name)
                         }
                     }
@@ -2708,7 +2714,7 @@ public struct LoadAndSamplerInspectorView: View {
                 VStack(alignment: .leading, spacing: 6) {
                     let isNotebook = viewModel.activeSurface == .notebook
                     let promptBinding: Binding<String> = isNotebook
-                        ? $viewModel.notebookSystemPrompt
+                        ? $notebookPresets.notebookSystemPrompt
                         : $settings.systemPrompt
                     HStack {
                         Text(isNotebook ? "NOTEBOOK SYSTEM PROMPT" : "CONVERSATION SYSTEM PROMPT")
@@ -2747,25 +2753,25 @@ public struct LoadAndSamplerInspectorView: View {
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
 
-                    Picker("Format", selection: $viewModel.responseFormatMode) {
+                    Picker("Format", selection: $chat.responseFormatMode) {
                         ForEach(StructuredOutputMode.allCases) { mode in
                             Text(mode.label).tag(mode)
                         }
                     }
                     .pickerStyle(.segmented)
 
-                    if viewModel.responseFormatMode == .jsonSchema {
+                    if chat.responseFormatMode == .jsonSchema {
                         HStack(spacing: 8) {
-                            TextField("Schema name", text: $viewModel.responseFormatSchemaName)
+                            TextField("Schema name", text: $chat.responseFormatSchemaName)
                                 .textFieldStyle(.roundedBorder)
                                 .font(.system(size: 11, design: .monospaced))
-                            Toggle("Strict", isOn: $viewModel.responseFormatStrict)
+                            Toggle("Strict", isOn: $chat.responseFormatStrict)
                                 .font(.caption)
                                 .toggleStyle(.switch)
                                 .controlSize(.mini)
                         }
 
-                        TextEditor(text: $viewModel.responseFormatSchemaJSON)
+                        TextEditor(text: $chat.responseFormatSchemaJSON)
                             .font(.system(size: 11, design: .monospaced))
                             .frame(minHeight: 92, maxHeight: 160)
                             .padding(5)
@@ -2774,7 +2780,7 @@ public struct LoadAndSamplerInspectorView: View {
                                     .fill(Color.secondary.opacity(contrast.isIncreased ? 0.14 : 0.08))
                             )
 
-                        if let err = viewModel.responseFormatValidationError {
+                        if let err = viewModel.chat.responseFormatValidationError {
                             Label(err, systemImage: "exclamationmark.triangle.fill")
                                 .font(.caption2)
                                 .foregroundStyle(.red)
@@ -2790,7 +2796,7 @@ public struct LoadAndSamplerInspectorView: View {
                 if let active = activeModel {
                     Divider()
 
-                    let fit = viewModel.assessModelRAMFit(active)
+                    let fit = viewModel.modelsPerf.assessModelRAMFit(active)
                     VStack(alignment: .leading, spacing: 8) {
                         Text("ACTIVE ENGINE PROVENANCE")
                             .font(.caption.weight(.semibold))

@@ -39,8 +39,8 @@ public struct PresetsSurface: View {
     }
 
     private var selectedPreset: PresetRecord? {
-        guard let selID = viewModel.selectedPresetRecordID else { return nil }
-        return viewModel.presets.first(where: { $0.id == selID })
+        guard let selID = viewModel.notebookPresets.selectedPresetRecordID else { return nil }
+        return viewModel.notebookPresets.presets.first(where: { $0.id == selID })
     }
 
     public var body: some View {
@@ -58,7 +58,7 @@ public struct PresetsSurface: View {
                         isCreatingNew: isCreatingNew,
                         onSelectPreset: { preset in
                             isCreatingNew = false
-                            viewModel.selectedPresetRecordID = preset.id
+                            viewModel.notebookPresets.selectedPresetRecordID = preset.id
                             loadDraft(from: preset)
                         }
                     )
@@ -72,7 +72,7 @@ public struct PresetsSurface: View {
                         isCreatingNew: isCreatingNew,
                         onSelectPreset: { preset in
                             isCreatingNew = false
-                            viewModel.selectedPresetRecordID = preset.id
+                            viewModel.notebookPresets.selectedPresetRecordID = preset.id
                             loadDraft(from: preset)
                         },
                         onNewPreset: beginCreateNewPreset
@@ -89,15 +89,15 @@ public struct PresetsSurface: View {
         .onAppear {
             syncInitialSelection()
             if previewModelID.isEmpty {
-                previewModelID = viewModel.selectedModelID.isEmpty
+                previewModelID = viewModel.modelsPerf.selectedModelID.isEmpty
                     ? (viewModel.notebookPresets.availableGenerationModels.first?.modelID ?? "")
-                    : viewModel.selectedModelID
+                    : viewModel.modelsPerf.selectedModelID
             }
             Task { await viewModel.notebookPresets.refreshRemotePublicModelsForPreview() }
         }
-        .onChange(of: viewModel.selectedPresetRecordID) { _, newID in
+        .onChange(of: viewModel.notebookPresets.selectedPresetRecordID) { _, newID in
             guard !isCreatingNew else { return }
-            if let newID, let preset = viewModel.presets.first(where: { $0.id == newID }), draftID != preset.id {
+            if let newID, let preset = viewModel.notebookPresets.presets.first(where: { $0.id == newID }), draftID != preset.id {
                 loadDraft(from: preset)
             }
         }
@@ -393,18 +393,18 @@ public struct PresetsSurface: View {
         HStack(spacing: 8) {
             if !isCreatingNew, let active = selectedPreset {
                 Button {
-                    viewModel.applyPreset(active)
+                    viewModel.activeDocumentSettings.applyPreset(active)
                 } label: {
                     Label(
-                        viewModel.selectedPresetName == active.name ? "Applied" : "Apply",
-                        systemImage: viewModel.selectedPresetName == active.name ? "checkmark.circle.fill" : "play.circle"
+                        viewModel.activeDocumentSettings.selectedPresetName == active.name ? "Applied" : "Apply",
+                        systemImage: viewModel.activeDocumentSettings.selectedPresetName == active.name ? "checkmark.circle.fill" : "play.circle"
                     )
                 }
                 .buttonStyle(.glass)
                 .controlSize(.small)
 
                 Button {
-                    if let copy = viewModel.duplicatePresetRecord(active) {
+                    if let copy = viewModel.notebookPresets.duplicatePresetRecord(active) {
                         isCreatingNew = false
                         loadDraft(from: copy)
                     }
@@ -435,12 +435,12 @@ public struct PresetsSurface: View {
     }
 
     private func syncInitialSelection() {
-        if viewModel.selectedPresetRecordID == nil, let first = viewModel.presets.first {
-            viewModel.selectedPresetRecordID = first.id
+        if viewModel.notebookPresets.selectedPresetRecordID == nil, let first = viewModel.notebookPresets.presets.first {
+            viewModel.notebookPresets.selectedPresetRecordID = first.id
         }
         if let active = selectedPreset {
             loadDraft(from: active)
-        } else if viewModel.presets.isEmpty {
+        } else if viewModel.notebookPresets.presets.isEmpty {
             beginCreateNewPreset()
         }
     }
@@ -454,8 +454,8 @@ public struct PresetsSurface: View {
         draftName = "Custom Preset"
         draftScope = "sampler"
         draftDescription = ""
-        draftSystemPrompt = viewModel.draftSystemPrompt
-        let activeOverlay = viewModel.unmaskedManualSamplerOverlay
+        draftSystemPrompt = viewModel.chat.draftSystemPrompt
+        let activeOverlay = viewModel.activeDocumentSettings.unmaskedManualSamplerOverlay
         draftTemperature = activeOverlay.temperature
         draftTopP = activeOverlay.topP
         draftTopK = activeOverlay.topK
@@ -550,7 +550,7 @@ public struct PresetsSurface: View {
         let trimmedSys = draftSystemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedPrompt: String? = draftScope == "full" ? (trimmedSys.isEmpty ? nil : draftSystemPrompt) : nil
         if isCreatingNew {
-            if let created = viewModel.createNewPresetRecord(
+            if let created = viewModel.notebookPresets.createNewPresetRecord(
                 name: draftName,
                 scope: draftScope,
                 description: draftDescription,
@@ -733,15 +733,15 @@ private struct PresetsHeaderBar: View {
                 Text("Saved Presets")
                     .font(.headline)
 
-                Text("\(viewModel.presets.count)")
+                Text("\(viewModel.notebookPresets.presets.count)")
                     .font(.caption2.monospacedDigit())
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
                     .background(Capsule().fill(Color.teal.opacity(0.16)))
                     .foregroundStyle(.teal)
 
-                if let activeName = viewModel.selectedPresetName {
-                    Text("Active: \(activeName)\(viewModel.isPresetModified ? " • modified" : "")")
+                if let activeName = viewModel.activeDocumentSettings.selectedPresetName {
+                    Text("Active: \(activeName)\(viewModel.activeDocumentSettings.isPresetModified ? " • modified" : "")")
                         .font(.caption.weight(.medium))
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
@@ -771,8 +771,8 @@ private struct PresetsCompactPickerBar: View {
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
-                ForEach(viewModel.filteredPresets) { preset in
-                    let selected = !isCreatingNew && viewModel.selectedPresetRecordID == preset.id
+                ForEach(viewModel.notebookPresets.filteredPresets) { preset in
+                    let selected = !isCreatingNew && viewModel.notebookPresets.selectedPresetRecordID == preset.id
                     Button {
                         onSelectPreset(preset)
                     } label: {
@@ -800,18 +800,19 @@ private struct PresetsMasterListPane: View {
     let onNewPreset: () -> Void
 
     var body: some View {
+        @Bindable var notebookPresets = viewModel.notebookPresets
         VStack(spacing: 8) {
             VStack(spacing: 6) {
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    TextField("Search presets…", text: $viewModel.presetSearchQuery)
+                    TextField("Search presets…", text: $notebookPresets.presetSearchQuery)
                         .textFieldStyle(.plain)
                         .font(.caption)
-                    if !viewModel.presetSearchQuery.isEmpty {
+                    if !viewModel.notebookPresets.presetSearchQuery.isEmpty {
                         Button {
-                            viewModel.presetSearchQuery = ""
+                            viewModel.notebookPresets.presetSearchQuery = ""
                         } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .font(.caption)
@@ -828,9 +829,9 @@ private struct PresetsMasterListPane: View {
                 Picker(
                     "Scope",
                     selection: Binding(
-                        get: { viewModel.presetScopeFilter ?? "all" },
+                        get: { viewModel.notebookPresets.presetScopeFilter ?? "all" },
                         set: { val in
-                            viewModel.presetScopeFilter = val == "all" ? nil : val
+                            viewModel.notebookPresets.presetScopeFilter = val == "all" ? nil : val
                         }
                     )
                 ) {
@@ -846,9 +847,9 @@ private struct PresetsMasterListPane: View {
             .padding(.top, 10)
 
             List {
-                ForEach(viewModel.filteredPresets) { preset in
-                    let isSelected = !isCreatingNew && viewModel.selectedPresetRecordID == preset.id
-                    let isApplied = viewModel.selectedPresetName == preset.name
+                ForEach(viewModel.notebookPresets.filteredPresets) { preset in
+                    let isSelected = !isCreatingNew && viewModel.notebookPresets.selectedPresetRecordID == preset.id
+                    let isApplied = viewModel.activeDocumentSettings.selectedPresetName == preset.name
                     Button {
                         onSelectPreset(preset)
                     } label: {
@@ -893,14 +894,14 @@ private struct PresetsMasterListPane: View {
                     )
                     .contextMenu {
                         Button {
-                            viewModel.applyPreset(preset)
+                            viewModel.activeDocumentSettings.applyPreset(preset)
                         } label: {
                             Label("Apply Preset", systemImage: "play.circle")
                                 .labelStyle(.titleAndIcon)
                         }
 
                         Button {
-                            if let copy = viewModel.duplicatePresetRecord(preset) {
+                            if let copy = viewModel.notebookPresets.duplicatePresetRecord(preset) {
                                 onSelectPreset(copy)
                             }
                         } label: {

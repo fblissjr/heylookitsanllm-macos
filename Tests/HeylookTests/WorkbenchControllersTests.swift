@@ -50,10 +50,10 @@ struct WorkbenchControllersTests {
         #expect(vm.modelsPerf.lastMetricsUpdatedAt == nil)
 
         // 3. Default UI state & cached @Observable projections + ASR filter
-        #expect(vm.autoSendVoiceTurn == false)
-        #expect(vm.activeModelDescription == nil)
-        #expect(vm.filteredModels.isEmpty)
-        #expect(vm.sortedActiveGGUFPorts.isEmpty)
+        #expect(vm.chat.autoSendVoiceTurn == false)
+        #expect(vm.modelsPerf.activeModelDescription == nil)
+        #expect(vm.modelsPerf.filteredModels.isEmpty)
+        #expect(vm.modelsPerf.sortedActiveGGUFPorts.isEmpty)
 
         let mlxChat = EngineDescription(
             modelID: "qwen3.5-0.8b-mlx",
@@ -79,24 +79,24 @@ struct WorkbenchControllersTests {
             tags: ["asr", "speech_recognizer"]
         )
 
-        vm.registeredModels = [mlxChat, ggufVLM, whisperASR]
-        #expect(vm.modelCountsByProvider[.mlx] == 1)
-        #expect(vm.modelCountsByProvider[.gguf] == 1)
-        #expect(vm.modelCountsByProvider[.coreai] == 1)
-        #expect(vm.generationModels.map(\.modelID) == ["qwen3.5-0.8b-mlx", "gemma4-26b-gguf"])
-        #expect(vm.availableASRModels.map(\.modelID).contains("whisper-large-v3-turbo"))
+        vm.modelsPerf.registeredModels = [mlxChat, ggufVLM, whisperASR]
+        #expect(vm.modelsPerf.modelCountsByProvider[.mlx] == 1)
+        #expect(vm.modelsPerf.modelCountsByProvider[.gguf] == 1)
+        #expect(vm.modelsPerf.modelCountsByProvider[.coreai] == 1)
+        #expect(vm.modelsPerf.generationModels.map(\.modelID) == ["qwen3.5-0.8b-mlx", "gemma4-26b-gguf"])
+        #expect(vm.chat.availableASRModels.map(\.modelID).contains("whisper-large-v3-turbo"))
 
-        vm.selectedModelID = "gemma4-26b-gguf"
-        #expect(vm.activeModelDescription?.modelID == "gemma4-26b-gguf")
-        #expect(vm.activeModelDescription?.supportsVision.value == true)
+        vm.modelsPerf.selectedModelID = "gemma4-26b-gguf"
+        #expect(vm.modelsPerf.activeModelDescription?.modelID == "gemma4-26b-gguf")
+        #expect(vm.modelsPerf.activeModelDescription?.supportsVision.value == true)
 
-        vm.selectedProviderFilter = .mlx
-        #expect(vm.filteredModels.map(\.modelID) == ["qwen3.5-0.8b-mlx"])
-        vm.selectedProviderFilter = nil
-        #expect(vm.filteredModels.count == 3)
+        vm.modelsPerf.selectedProviderFilter = .mlx
+        #expect(vm.modelsPerf.filteredModels.map(\.modelID) == ["qwen3.5-0.8b-mlx"])
+        vm.modelsPerf.selectedProviderFilter = nil
+        #expect(vm.modelsPerf.filteredModels.count == 3)
 
-        vm.activeGGUFPorts = ["z-model": 18082, "a-model": 18080, "m-model": 18081]
-        #expect(vm.sortedActiveGGUFPorts == ["a-model::18080", "m-model::18081", "z-model::18082"])
+        vm.modelsPerf.activeGGUFPorts = ["z-model": 18082, "a-model": 18080, "m-model": 18081]
+        #expect(vm.modelsPerf.sortedActiveGGUFPorts == ["a-model::18080", "m-model::18081", "z-model::18082"])
 
         vm.pendingConfirmation = .clearEmbeddingIndex
         #expect(vm.pendingConfirmation?.id == "clearEmbeddingIndex")
@@ -122,8 +122,8 @@ struct WorkbenchControllersTests {
             modelPath: sandbox.modelsDir.appendingPathComponent("think-mlx").path,
             supportsThinking: ProvenanceField(value: true, provenance: .derived)
         )
-        vm.registeredModels = [modelDesc]
-        vm.selectedModelID = modelDesc.modelID
+        vm.modelsPerf.registeredModels = [modelDesc]
+        vm.modelsPerf.selectedModelID = modelDesc.modelID
 
         // 1. Separate chatSettings vs notebookSettings isolation across surface switch
         vm.chatSettings.systemPrompt = "Chat system prompt"
@@ -235,8 +235,8 @@ struct WorkbenchControllersTests {
         )
         await vm.scheduler.register(provider: TestStubInferenceProvider(description: visionModel), description: visionModel)
         await vm.scheduler.register(provider: TestStubInferenceProvider(description: textOnlyModel), description: textOnlyModel)
-        vm.registeredModels = [visionModel, textOnlyModel]
-        vm.selectedModelID = "vlm-mlx"
+        vm.modelsPerf.registeredModels = [visionModel, textOnlyModel]
+        vm.modelsPerf.selectedModelID = "vlm-mlx"
 
         let pngBytes = try TestFixtures.makeMinimalPNGData()
 
@@ -244,7 +244,7 @@ struct WorkbenchControllersTests {
         #expect(vm.chat.stageMediaDataIfAllowed(kind: .image, mimeType: "image/png", filename: "staged.png", data: pngBytes) == true)
         vm.chat.selectGenerationModel("text-mlx")
         #expect(vm.chat.pendingModelSwitchTargetID == nil)
-        #expect(vm.selectedModelID == "text-mlx")
+        #expect(vm.modelsPerf.selectedModelID == "text-mlx")
 
         // 2. While on text-only model: staging new media fails AND existing staged image triggers warning & hard send block!
         #expect(vm.chat.stageMediaDataIfAllowed(kind: .image, mimeType: "image/png", filename: "blocked.png", data: pngBytes) == false)
@@ -273,10 +273,10 @@ struct WorkbenchControllersTests {
         vm.chat.selectConversation(conv.id)
         vm.chat.selectGenerationModel("text-mlx")
         #expect(vm.chat.pendingModelSwitchTargetID == "text-mlx")
-        #expect(vm.selectedModelID == "vlm-mlx")
+        #expect(vm.modelsPerf.selectedModelID == "vlm-mlx")
         vm.chat.cancelPendingModelSwitch()
         #expect(vm.chat.pendingModelSwitchTargetID == nil)
-        #expect(vm.selectedModelID == "vlm-mlx")
+        #expect(vm.modelsPerf.selectedModelID == "vlm-mlx")
     }
 
     @Test("EmbeddingsStudioController defaults to compareMatrix, promotes multi-block Compare items to Lab, and evaluates 8-case CoreGraphics sample set")

@@ -122,7 +122,6 @@ public actor SpeechTranscriptionService {
     #if canImport(CoreAISpeech)
     private var loadedSpeechModel: SpeechRecognitionModel?
     #endif
-    private var loadedCohereCoreMLModel: CohereCoreMLSpeechModel?
 
     public init(description: EngineDescription, manifest: CoreAIBundleManifest? = nil) {
         self.modelID = description.modelID
@@ -151,11 +150,6 @@ public actor SpeechTranscriptionService {
             return
         }
 
-        if bundleManifest?.isCoreMLCohereSpeech == true {
-            _ = try ensureCohereCoreMLLoaded()
-            return
-        }
-
         #if canImport(CoreAISpeech)
         if bundleManifest?.isSpeechRecognizer == true {
             _ = try await ensureCoreAISpeechLoaded()
@@ -173,7 +167,6 @@ public actor SpeechTranscriptionService {
         #if canImport(CoreAISpeech)
         loadedSpeechModel = nil
         #endif
-        loadedCohereCoreMLModel = nil
         descriptionState.isLoaded = false
     }
 
@@ -185,51 +178,6 @@ public actor SpeechTranscriptionService {
         wavData: Data,
         languageHint: String = "en"
     ) async throws -> ANESpeechTranscriptionResult {
-        if !isSystemSpeechProvider, bundleManifest?.isCoreMLCohereSpeech == true {
-            let cohereModel = try ensureCohereCoreMLLoaded()
-            let targetRate = CohereCoreMLSpeechModel.sampleRateHz
-            let samples = await Self.decodeAudioMonoPCM(from: wavData, targetSampleRate: targetRate)
-            let stats = Self.computeAudioStats(samples: samples, sampleRate: targetRate)
-            guard !samples.isEmpty else {
-                return ANESpeechTranscriptionResult(
-                    text: "",
-                    durationSeconds: 0,
-                    sampleRateHz: targetRate,
-                    rmsEnergy: 0,
-                    melFrames: 0,
-                    computePlacement: .ane,
-                    backend: "coreml_cohere_ane",
-                    modelID: modelID
-                )
-            }
-            do {
-                let isNearSilence = stats.rmsEnergy < Self.silenceRMSThreshold
-                let text = try await cohereModel.transcribe(
-                    pcm: samples,
-                    languageHint: languageHint,
-                    maxTokensPerChunk: isNearSilence ? 1 : 250
-                )
-                let cleaned = isNearSilence ? "" : text.trimmingCharacters(in: .whitespacesAndNewlines)
-                return ANESpeechTranscriptionResult(
-                    text: cleaned,
-                    durationSeconds: stats.durationSeconds,
-                    sampleRateHz: targetRate,
-                    rmsEnergy: stats.rmsEnergy,
-                    melFrames: stats.melFrames,
-                    computePlacement: .ane,
-                    backend: "coreml_cohere_ane",
-                    modelID: modelID
-                )
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                throw ProviderExecutionError.runtimeUnavailable(
-                    modelID: modelID,
-                    detail: "Cohere CoreML ANE transcription failed: \(error.localizedDescription)"
-                )
-            }
-        }
-
         #if canImport(CoreAISpeech)
         if !isSystemSpeechProvider, bundleManifest?.isSpeechRecognizer == true {
             let speechModel = try await ensureCoreAISpeechLoaded()
@@ -292,30 +240,6 @@ public actor SpeechTranscriptionService {
             detail = "Speech ASR model runtime is not loaded at \(descriptionState.modelPath)"
         }
         throw ProviderExecutionError.runtimeUnavailable(modelID: modelID, detail: detail)
-    }
-
-    private func ensureCohereCoreMLLoaded() throws -> CohereCoreMLSpeechModel {
-        if let existing = loadedCohereCoreMLModel {
-            return existing
-        }
-        let bundleURL = URL(fileURLWithPath: descriptionState.modelPath)
-        guard FileManager.default.fileExists(atPath: bundleURL.path) else {
-            throw ProviderExecutionError.checkpointNotFound(
-                modelID: modelID,
-                path: descriptionState.modelPath
-            )
-        }
-        do {
-            let model = try CohereCoreMLSpeechModel(bundleURL: bundleURL, computeUnits: .cpuAndNeuralEngine)
-            loadedCohereCoreMLModel = model
-            descriptionState.isLoaded = true
-            return model
-        } catch {
-            throw ProviderExecutionError.runtimeUnavailable(
-                modelID: modelID,
-                detail: "Failed to load Cohere CoreML ANE bundle at \(descriptionState.modelPath): \(error.localizedDescription)"
-            )
-        }
     }
 
     #if canImport(CoreAISpeech)

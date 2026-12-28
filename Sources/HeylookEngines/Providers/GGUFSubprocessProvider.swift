@@ -409,7 +409,6 @@ public actor GGUFSubprocessProvider: InferenceProvider {
     private var descriptionState: EngineDescription
     public nonisolated let spawnConfig: GGUFSpawnConfig
     private var activeSpawnConfig: GGUFSpawnConfig
-    private var prefixCache = PrefixCacheTracker()
     private var unloadCount: Int = 0
     private var observedProps: GGUFServerProps?
     private var lastContextUsed: Int?
@@ -823,13 +822,13 @@ public actor GGUFSubprocessProvider: InferenceProvider {
             speculativeInForce: descriptionState.isLoaded
                 ? ((activeSpawnConfig.draftModelPath != nil) || (activeSpawnConfig.specType != nil))
                 : nil,
-            isPrefixCacheWarm: prefixCache.isWarm,
+            isPrefixCacheWarm: (lastContextUsed ?? 0) > 0,
             contextUsed: lastContextUsed
         )
     }
 
     public func isPrefixCacheWarm() -> Bool {
-        prefixCache.isWarm
+        (lastContextUsed ?? 0) > 0
     }
 
     public func totalUnloadCount() -> Int {
@@ -861,7 +860,6 @@ public actor GGUFSubprocessProvider: InferenceProvider {
     }
 
     public func clearCache() async -> Bool {
-        prefixCache.reset()
         lastContextUsed = nil
         #if os(macOS)
         if let proc = process, proc.isRunning {
@@ -883,7 +881,6 @@ public actor GGUFSubprocessProvider: InferenceProvider {
         SubprocessLifecycleRegistry.shared.terminate(for: modelID)
         process = nil
         #endif
-        prefixCache.reset()
         observedProps = nil
         lastContextUsed = nil
         descriptionState.isLoaded = false
@@ -1072,7 +1069,13 @@ public actor GGUFSubprocessProvider: InferenceProvider {
         effectiveSampling: SamplerSettings,
         registry: RequestRegistry
     ) -> AsyncThrowingStream<GenerationChunk, Error> {
-        let cacheReport = prefixCache.evaluate(system: request.system, messages: request.messages)
+        let cacheReport = CacheReport(
+            promptTokens: 0,
+            cachedTokens: 0,
+            processedTokens: 0,
+            outcome: .miss,
+            cause: "cold"
+        )
         let dirURL = HeylookConfig.resolveModelDirectoryURL(from: descriptionState.modelPath)
         let sidecar = HeylookConfig.loadSidecar(in: dirURL)
         let enableThinking = ModelSpecializationRegistry.resolveThinkingEnabled(
@@ -1106,7 +1109,6 @@ public actor GGUFSubprocessProvider: InferenceProvider {
     }
 
     private func recordAssistantTurn(_ reply: String, usedContext: Int? = nil) {
-        prefixCache.recordAssistantReply(reply)
         if let usedContext {
             lastContextUsed = usedContext
         }

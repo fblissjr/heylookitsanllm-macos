@@ -3003,7 +3003,7 @@ public final class ChatController {
         pendingStreamingUserMessage = nil
     }
 
-    nonisolated private static func parseSSEFrame(_ frame: String) -> (event: String, data: String)? {
+    nonisolated static func parseSSEFrame(_ frame: String) -> (event: String, data: String)? {
         var eventName = ""
         var dataLines: [String] = []
         for rawLine in frame.split(separator: "\n", omittingEmptySubsequences: false) {

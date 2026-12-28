@@ -658,9 +658,6 @@ public actor ComputeScheduler {
             guard let manifest = try? CoreAIBundleManifest.inspect(at: URL(fileURLWithPath: desc.modelPath)) else {
                 return false
             }
-            if manifest.isCoreMLCohereSpeech {
-                return true
-            }
             #if canImport(CoreAISpeech)
             return manifest.isSpeechRecognizer
             #else
@@ -727,9 +724,6 @@ public actor ComputeScheduler {
         for desc in explicitASRs {
             if let manifest = try? CoreAIBundleManifest.inspect(at: URL(fileURLWithPath: desc.modelPath)),
                let provider = providers[desc.modelID] as? CoreAIProvider {
-                if manifest.isCoreMLCohereSpeech {
-                    return (provider, true)
-                }
                 #if canImport(CoreAISpeech)
                 if manifest.isSpeechRecognizer {
                     return (provider, true)

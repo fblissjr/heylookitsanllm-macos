@@ -144,6 +144,7 @@ struct SamplerAndTemplateTests {
         }
     }
 
+    #if canImport(Jinja)
     @Test("HeylookJinjaRenderer evaluates AST constructs, validates syntax, detects prefix instability, and runs 4-shape refusal probes")
     func testHeylookJinjaRendererASTStabilityAnd4ShapeProbes() throws {
         let complexTemplate = """
@@ -281,6 +282,7 @@ struct SamplerAndTemplateTests {
         )
         #expect(noThinkInfo.thinkingControls.supportsThinking == false)
     }
+    #endif
 
     @Test("ChatTemplateState ladder, HF SHA-1 modifiedSinceDownload, unloaded stale=null, and PUT/DELETE HTTP contract")
     func testChatTemplateLadderSHA1StalenessAndHTTPRoutes() async throws {
@@ -544,7 +546,7 @@ struct SamplerAndTemplateTests {
             to: mistralDir.appendingPathComponent("params.json"), atomically: true, encoding: .utf8
         )
 
-        let discovered = HeylookConfig(scanFolders: [sandbox.modelsDir.path]).discoverConfiguredModels()
+        let discovered = HeylookConfig(scanFolders: [sandbox.modelsDir.path]).discoverConfiguredModels(includeCoreAI: true)
         let ids = discovered.map(\.modelID)
         #expect(ids.contains("Inkling-2-Mini"))
         #expect(ids.contains("NemoChonk"))
@@ -618,6 +620,7 @@ struct SamplerAndTemplateTests {
     }
     #endif
 
+    #if canImport(Jinja)
     @Test("HeylookJinjaRenderer supports HuggingFace {% generation %} blocks and extracts depth controls")
     func testJinjaGenerationBlockAndThinkingControls() throws {
         let template = """
@@ -670,4 +673,5 @@ struct SamplerAndTemplateTests {
             )
         }
     }
+    #endif
 }

@@ -2141,7 +2141,7 @@ public actor WorkbenchService: WorkbenchBackend {
         }
         if let hybrid = defaultEmbeddingEngine as? HybridLocalEmbeddingEngine {
             return hybrid.hasCompiledANETowers
-                && CheckpointPieceTokenizer.load(from: hybrid.checkpointURL) != nil
+                && FileManager.default.fileExists(atPath: hybrid.checkpointURL.appendingPathComponent("tokenizer.json").path)
         }
         let defaultDir = NativeMLXEmbeddingGemma2.defaultCheckpointURL
         return FileManager.default.fileExists(atPath: defaultDir.appendingPathComponent("config.json").path)

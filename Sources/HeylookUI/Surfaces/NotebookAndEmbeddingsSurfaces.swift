@@ -25,12 +25,13 @@ struct NotebookSurface: View {
     @State private var showNotebookSystemPrompt: Bool = false
 
     private var wordCount: Int {
-        viewModel.notebookBody
+        viewModel.notebookPresets.notebookBody
             .split { $0.isWhitespace || $0.isNewline }
             .count
     }
 
     var body: some View {
+        @Bindable var notebookPresets = viewModel.notebookPresets
         let contrastStyle = AdaptiveContrastStyle(colorSchemeContrast)
         let promptState = viewModel.notebookPresets.notebookPromptChipState
         let models = viewModel.notebookPresets.availableGenerationModels
@@ -75,9 +76,9 @@ struct NotebookSurface: View {
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(.secondary)
                         Spacer()
-                        if !viewModel.notebookSystemPrompt.isEmpty {
+                        if !viewModel.notebookPresets.notebookSystemPrompt.isEmpty {
                             Button("Clear") {
-                                viewModel.notebookSystemPrompt = ""
+                                viewModel.notebookPresets.notebookSystemPrompt = ""
                                 viewModel.notebookSettings.flushPendingPromptSave()
                             }
                             .font(.caption2)
@@ -94,7 +95,7 @@ struct NotebookSurface: View {
                         .buttonStyle(.bordered)
                         .controlSize(.mini)
                     }
-                    TextEditor(text: $viewModel.notebookSystemPrompt)
+                    TextEditor(text: $notebookPresets.notebookSystemPrompt)
                         .font(.system(size: 12, design: .monospaced))
                         .frame(minHeight: 62, maxHeight: 120)
                         .padding(6)
@@ -116,19 +117,19 @@ struct NotebookSurface: View {
 
             ZStack(alignment: .topLeading) {
                 CursorAwareTextEditor(
-                    text: $viewModel.notebookBody,
-                    selectedRange: $viewModel.notebookSelectedRange,
-                    isEditable: !viewModel.isNotebookGenerating,
+                    text: $notebookPresets.notebookBody,
+                    selectedRange: $notebookPresets.notebookSelectedRange,
+                    isEditable: !viewModel.notebookPresets.isNotebookGenerating,
                     onUserEdit: {
-                        viewModel.noteNotebookUserEdited()
+                        viewModel.notebookPresets.noteNotebookUserEdited()
                     },
                     onCommitBlur: {
-                        viewModel.flushNotebookSaveIfDirty()
+                        viewModel.notebookPresets.flushNotebookSaveIfDirty()
                     }
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                if viewModel.notebookBody.isEmpty && !viewModel.isNotebookGenerating {
+                if viewModel.notebookPresets.notebookBody.isEmpty && !viewModel.notebookPresets.isNotebookGenerating {
                     Text("Start writing, or click Continue at Cursor to generate into an empty notebook…")
                         .font(.system(size: 13.5, design: .monospaced))
                         .foregroundStyle(.tertiary)
@@ -141,7 +142,7 @@ struct NotebookSurface: View {
             .overlay {
                 RoundedRectangle(cornerRadius: 10)
                     .strokeBorder(
-                        viewModel.isNotebookGenerating
+                        viewModel.notebookPresets.isNotebookGenerating
                             ? Color.accentColor.opacity(0.55)
                             : contrastStyle.borderColor(.secondary),
                         lineWidth: contrastStyle.isIncreased ? 1.2 : 1
@@ -149,14 +150,14 @@ struct NotebookSurface: View {
             }
 
             HStack {
-                let cursorSummary = viewModel.hasNotebookSelection
-                    ? "Sel \(viewModel.notebookSelectedRange.length) chars at \(viewModel.notebookSelectedRange.location)"
-                    : "Cursor \(viewModel.notebookSelectedRange.location)"
-                Text("\(wordCount) words • \(viewModel.notebookBody.count) chars • \(cursorSummary)")
+                let cursorSummary = viewModel.notebookPresets.hasNotebookSelection
+                    ? "Sel \(viewModel.notebookPresets.notebookSelectedRange.length) chars at \(viewModel.notebookPresets.notebookSelectedRange.location)"
+                    : "Cursor \(viewModel.notebookPresets.notebookSelectedRange.location)"
+                Text("\(wordCount) words • \(viewModel.notebookPresets.notebookBody.count) chars • \(cursorSummary)")
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.secondary)
                 Spacer()
-                if let activeModel = viewModel.activeModelDescription {
+                if let activeModel = viewModel.modelsPerf.activeModelDescription {
                     Text("Model: \(activeModel.modelID) (\(activeModel.computePlacement.value.label))")
                         .font(.caption2.monospaced())
                         .foregroundStyle(.secondary)
@@ -169,7 +170,7 @@ struct NotebookSurface: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onChange(of: scenePhase) { _, phase in
             if phase == .background || phase == .inactive {
-                viewModel.flushNotebookSaveIfDirty()
+                viewModel.notebookPresets.flushNotebookSaveIfDirty()
             }
         }
         .onChange(of: showNotebookSystemPrompt) { _, isVisible in
@@ -178,27 +179,28 @@ struct NotebookSurface: View {
             }
         }
         .onDisappear {
-            viewModel.flushNotebookSaveIfDirty()
+            viewModel.notebookPresets.flushNotebookSaveIfDirty()
         }
     }
 
     @ViewBuilder
     private func notebookTitleAndStatusCluster(contrastStyle: AdaptiveContrastStyle) -> some View {
-        TextField("Notebook Title", text: $viewModel.notebookTitle)
+        @Bindable var notebookPresets = viewModel.notebookPresets
+        TextField("Notebook Title", text: $notebookPresets.notebookTitle)
             .font(.title3.weight(.semibold))
             .textFieldStyle(.roundedBorder)
             .frame(minWidth: 120, maxWidth: horizontalSizeClass == .compact ? 220 : 280)
 
-        Text(viewModel.isNotebookDirty ? "Saving…" : "Saved")
+        Text(viewModel.notebookPresets.isNotebookDirty ? "Saving…" : "Saved")
             .font(.caption2.monospaced())
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
             .background(
-                (viewModel.isNotebookDirty ? Color.orange : Color.secondary)
+                (viewModel.notebookPresets.isNotebookDirty ? Color.orange : Color.secondary)
                     .opacity(contrastStyle.chipFillOpacity * 0.65),
                 in: Capsule()
             )
-            .foregroundStyle(viewModel.isNotebookDirty ? .orange : .secondary)
+            .foregroundStyle(viewModel.notebookPresets.isNotebookDirty ? .orange : .secondary)
     }
 
     @ViewBuilder
@@ -251,23 +253,23 @@ struct NotebookSurface: View {
     private func notebookPresetMenu(contrastStyle: AdaptiveContrastStyle) -> some View {
         Menu {
             Button {
-                viewModel.clearPresetSelection()
+                viewModel.activeDocumentSettings.clearPresetSelection()
             } label: {
                 HStack {
                     Text("Model Defaults (No Preset)")
-                    if viewModel.selectedPresetName == nil {
+                    if viewModel.activeDocumentSettings.selectedPresetName == nil {
                         Image(systemName: "checkmark")
                     }
                 }
             }
             Divider()
-            ForEach(viewModel.presets) { preset in
+            ForEach(viewModel.notebookPresets.presets) { preset in
                 Button {
-                    viewModel.applyPreset(preset)
+                    viewModel.activeDocumentSettings.applyPreset(preset)
                 } label: {
                     HStack {
                         Text(preset.name)
-                        if viewModel.selectedPresetName == preset.name {
+                        if viewModel.activeDocumentSettings.selectedPresetName == preset.name {
                             Image(systemName: "checkmark")
                         }
                     }
@@ -282,10 +284,10 @@ struct NotebookSurface: View {
             }
         } label: {
             let labelText: String = {
-                if let name = viewModel.selectedPresetName {
-                    return viewModel.isPresetModified ? "\(name) (modified)" : name
+                if let name = viewModel.activeDocumentSettings.selectedPresetName {
+                    return viewModel.activeDocumentSettings.isPresetModified ? "\(name) (modified)" : name
                 }
-                return viewModel.hasAnyManualSamplerOverride ? "Custom Samplers" : "Model Defaults"
+                return viewModel.activeDocumentSettings.hasAnyManualSamplerOverride ? "Custom Samplers" : "Model Defaults"
             }()
             HStack(spacing: 4) {
                 Image(systemName: "dial.medium")
@@ -297,13 +299,13 @@ struct NotebookSurface: View {
             .padding(.vertical, 4)
             .background(
                 Capsule().fill(
-                    (viewModel.selectedPresetName != nil ? Color.indigo : Color.secondary)
+                    (viewModel.activeDocumentSettings.selectedPresetName != nil ? Color.indigo : Color.secondary)
                         .opacity(contrastStyle.chipFillOpacity)
                 )
             )
             .overlay {
                 Capsule().strokeBorder(
-                    contrastStyle.borderColor(viewModel.selectedPresetName != nil ? .indigo : .secondary),
+                    contrastStyle.borderColor(viewModel.activeDocumentSettings.selectedPresetName != nil ? .indigo : .secondary),
                     lineWidth: contrastStyle.isIncreased ? 1 : 0
                 )
             }
@@ -347,11 +349,11 @@ struct NotebookSurface: View {
 
     @ViewBuilder
     private var notebookPrimaryCompactAction: some View {
-        if viewModel.isNotebookGenerating {
+        if viewModel.notebookPresets.isNotebookGenerating {
             HStack(spacing: 6) {
                 ProgressView().controlSize(.small)
                 Button(role: .destructive) {
-                    viewModel.cancelNotebookGeneration()
+                    viewModel.notebookPresets.cancelNotebookGeneration()
                 } label: {
                     Label("Stop", systemImage: "stop.fill")
                 }
@@ -361,7 +363,7 @@ struct NotebookSurface: View {
             }
         } else {
             Button {
-                Task { await viewModel.continueNotebookGeneration() }
+                Task { await viewModel.notebookPresets.continueNotebookGeneration() }
             } label: {
                 Label("Continue", systemImage: "sparkles")
             }
@@ -373,7 +375,7 @@ struct NotebookSurface: View {
     private var notebookCompactOverflowActions: some View {
         HStack(spacing: 6) {
             Button {
-                viewModel.saveNotebook()
+                viewModel.notebookPresets.saveNotebook()
             } label: {
                 Label("Save", systemImage: "square.and.arrow.down")
             }
@@ -381,25 +383,7 @@ struct NotebookSurface: View {
             .controlSize(.small)
 
             Button {
-                Task { await viewModel.summarizeNotebook() }
-            } label: {
-                Label("Summarize", systemImage: "list.bullet.rectangle")
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .disabled(viewModel.isNotebookGenerating || viewModel.notebookBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-
-            Button {
-                Task { await viewModel.analyzeNotebookSelection() }
-            } label: {
-                Label("Analyze", systemImage: "wand.and.stars")
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .disabled(viewModel.isNotebookGenerating || !viewModel.hasNotebookSelection)
-
-            Button {
-                viewModel.saveNotebookToConversations()
+                viewModel.notebookPresets.saveNotebookToConversations()
             } label: {
                 Label("Send to Chat", systemImage: "bubble.left.and.bubble.right")
             }
@@ -410,35 +394,16 @@ struct NotebookSurface: View {
 
     private var notebookActionCluster: some View {
         HStack(spacing: 8) {
-            if viewModel.isNotebookGenerating {
+            if viewModel.notebookPresets.isNotebookGenerating {
                 ProgressView()
                     .controlSize(.small)
             }
 
             GlassEffectContainer(spacing: 8) {
                 HStack(spacing: 8) {
-                    Button {
-                        Task { await viewModel.summarizeNotebook() }
-                    } label: {
-                        Label("Insert Summary", systemImage: "list.bullet.rectangle")
-                    }
-                    .buttonStyle(.glass)
-                    .controlSize(.small)
-                    .disabled(viewModel.isNotebookGenerating || viewModel.notebookBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-
-                    Button {
-                        Task { await viewModel.analyzeNotebookSelection() }
-                    } label: {
-                        Label("Analyze Selection", systemImage: "wand.and.stars")
-                    }
-                    .buttonStyle(.glass)
-                    .controlSize(.small)
-                    .disabled(viewModel.isNotebookGenerating || !viewModel.hasNotebookSelection)
-                    .help(viewModel.hasNotebookSelection ? "Critique highlighted selection" : "Highlight a passage in the editor to enable Analyze Selection")
-
-                    if viewModel.isNotebookGenerating {
+                    if viewModel.notebookPresets.isNotebookGenerating {
                         Button(role: .destructive) {
-                            viewModel.cancelNotebookGeneration()
+                            viewModel.notebookPresets.cancelNotebookGeneration()
                         } label: {
                             Label("Stop", systemImage: "stop.fill")
                         }
@@ -448,7 +413,7 @@ struct NotebookSurface: View {
                         .help("Stop inline generation and keep partial text (Esc)")
                     } else {
                         Button {
-                            Task { await viewModel.continueNotebookGeneration() }
+                            Task { await viewModel.notebookPresets.continueNotebookGeneration() }
                         } label: {
                             Label("Continue at Cursor", systemImage: "sparkles")
                         }
@@ -458,7 +423,7 @@ struct NotebookSurface: View {
                     }
 
                     Button {
-                        viewModel.saveNotebook()
+                        viewModel.notebookPresets.saveNotebook()
                     } label: {
                         Label("Save", systemImage: "square.and.arrow.down")
                     }
@@ -467,7 +432,7 @@ struct NotebookSurface: View {
                     .keyboardShortcut("s", modifiers: [.command])
 
                     Button {
-                        viewModel.saveNotebookToConversations()
+                        viewModel.notebookPresets.saveNotebookToConversations()
                     } label: {
                         Label("Send to Chat", systemImage: "bubble.left.and.bubble.right")
                     }
@@ -488,7 +453,11 @@ struct EmbeddingsStudioSurface: View {
     @FocusState private var isSearchFocused: Bool
     @State private var showIndexingImporter = false
 
-    private let orderedModes: [EmbeddingsSubMode] = [.compareMatrix, .evalLab, .search]
+    private var orderedModes: [EmbeddingsSubMode] {
+        FeatureFlags.enableExperimentalCorpus
+            ? [.compareMatrix, .evalLab, .search]
+            : [.compareMatrix, .evalLab]
+    }
 
     private func modeTitle(for mode: EmbeddingsSubMode) -> String {
         switch mode {
@@ -499,6 +468,7 @@ struct EmbeddingsStudioSurface: View {
     }
 
     var body: some View {
+        @Bindable var embeddings = viewModel.embeddings
         let contrastStyle = AdaptiveContrastStyle(colorSchemeContrast)
         VStack(spacing: 0) {
             // Top Mode Switcher Bar (Compare | Embedding Lab | Media Corpus (mbed))
@@ -519,7 +489,7 @@ struct EmbeddingsStudioSurface: View {
 
             Divider()
 
-            switch viewModel.embeddingsSubMode {
+            switch viewModel.embeddings.embeddingsSubMode {
             case .search:
                 EmbeddingsSearchHeaderBar(
                     viewModel: viewModel,
@@ -536,7 +506,7 @@ struct EmbeddingsStudioSurface: View {
                 Divider()
 
                 // Results List or Empty State
-                if viewModel.searchHits.isEmpty {
+                if viewModel.embeddings.searchHits.isEmpty {
                     ContentUnavailableView {
                         Label("No Matching Artifacts", systemImage: "doc.text.magnifyingglass")
                     } description: {
@@ -552,22 +522,22 @@ struct EmbeddingsStudioSurface: View {
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    List(selection: $viewModel.selectedHit) {
-                        ForEach(viewModel.searchHits) { hit in
+                    List(selection: $embeddings.selectedHit) {
+                        ForEach(viewModel.embeddings.searchHits) { hit in
                             HitRowView(hit: hit)
                                 .tag(hit)
                         }
                     }
                     .listStyle(.inset)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .onChange(of: viewModel.selectedHit) { _, newHit in
+                    .onChange(of: viewModel.embeddings.selectedHit) { _, newHit in
                         if newHit != nil {
                             viewModel.showInspector = true
                         }
                     }
                 }
 
-                if viewModel.showEvalLabDrawer {
+                if viewModel.embeddings.showEvalLabDrawer {
                     Divider()
                     EmbeddingsEvalLabDrawer(viewModel: viewModel)
                 }
@@ -581,7 +551,7 @@ struct EmbeddingsStudioSurface: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear {
-            if viewModel.embeddingsSubMode == .search {
+            if viewModel.embeddings.embeddingsSubMode == .search {
                 isSearchFocused = true
             }
             Task { await viewModel.embeddings.refreshEmbeddingModels() }
@@ -592,13 +562,15 @@ struct EmbeddingsStudioSurface: View {
             allowsMultipleSelection: true
         ) { result in
             if case .success(let urls) = result {
-                viewModel.startIndexing(urls)
+                viewModel.embeddings.startIndexing(urls)
             }
         }
     }
 
+    @ViewBuilder
     private var modePicker: some View {
-        Picker("Embeddings Mode", selection: $viewModel.embeddingsSubMode) {
+        @Bindable var embeddings = viewModel.embeddings
+        Picker("Embeddings Mode", selection: $embeddings.embeddingsSubMode) {
             ForEach(orderedModes) { mode in
                 Label(modeTitle(for: mode), systemImage: mode.icon)
                     .tag(mode)
@@ -616,8 +588,8 @@ struct EmbeddingsStudioSurface: View {
                 .frame(width: 7, height: 7)
             Text(
                 viewModel.embeddings.selectedEmbeddingModelID.isEmpty
-                    ? viewModel.activeQueryTowersLabel
-                    : "\(viewModel.embeddings.selectedEmbeddingModelID) • \(viewModel.activeQueryTowersLabel)"
+                    ? viewModel.embeddings.activeQueryTowersLabel
+                    : "\(viewModel.embeddings.selectedEmbeddingModelID) • \(viewModel.embeddings.activeQueryTowersLabel)"
             )
             .font(.caption2.monospaced())
             .foregroundStyle(.secondary)
@@ -637,22 +609,23 @@ private struct EmbeddingsSearchHeaderBar: View {
     @State private var showQueryMediaImporter = false
 
     var body: some View {
+        @Bindable var embeddings = viewModel.embeddings
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
                 Image(systemName: "magnifyingglass")
                     .foregroundStyle(.secondary)
                     .font(.system(size: 15, weight: .semibold))
 
-                TextField("Search across text, code, PDFs, images, audio & video…", text: $viewModel.embeddingQuery)
+                TextField("Search across text, code, PDFs, images, audio & video…", text: $embeddings.embeddingQuery)
                     .textFieldStyle(.roundedBorder)
                     .font(.system(size: 14))
                     .focused(isSearchFocused)
                     .defaultFocus(isSearchFocused, true)
                     .onSubmit {
-                        Task { await viewModel.runEmbeddingSearch() }
+                        Task { await viewModel.embeddings.runEmbeddingSearch() }
                     }
-                    .onChange(of: viewModel.embeddingQuery) { _, _ in
-                        viewModel.scheduleEmbeddingSearchDebounced()
+                    .onChange(of: viewModel.embeddings.embeddingQuery) { _, _ in
+                        viewModel.embeddings.scheduleEmbeddingSearchDebounced()
                     }
 
                 Button {
@@ -665,16 +638,16 @@ private struct EmbeddingsSearchHeaderBar: View {
                 .help("Attach an image or audio clip for multimodal query search")
 
                 Button("Search") {
-                    Task { await viewModel.runEmbeddingSearch() }
+                    Task { await viewModel.embeddings.runEmbeddingSearch() }
                 }
                 .buttonStyle(.glassProminent)
                 .controlSize(.small)
 
-                if !viewModel.embeddingQuery.isEmpty || viewModel.queryAttachmentURL != nil {
+                if !viewModel.embeddings.embeddingQuery.isEmpty || viewModel.embeddings.queryAttachmentURL != nil {
                     Button {
-                        viewModel.embeddingQuery = ""
-                        viewModel.queryAttachmentURL = nil
-                        Task { await viewModel.runEmbeddingSearch() }
+                        viewModel.embeddings.embeddingQuery = ""
+                        viewModel.embeddings.queryAttachmentURL = nil
+                        Task { await viewModel.embeddings.runEmbeddingSearch() }
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundStyle(.secondary)
@@ -686,7 +659,7 @@ private struct EmbeddingsSearchHeaderBar: View {
                 }
             }
 
-            if let attachment = viewModel.queryAttachmentURL {
+            if let attachment = viewModel.embeddings.queryAttachmentURL {
                 let kind = ArtifactKind.detect(from: attachment) ?? .image
                 HStack(spacing: 6) {
                     Image(systemName: kind.systemImage)
@@ -696,8 +669,8 @@ private struct EmbeddingsSearchHeaderBar: View {
                         .font(.caption.weight(.medium))
                         .lineLimit(1)
                     Button {
-                        viewModel.queryAttachmentURL = nil
-                        Task { await viewModel.runEmbeddingSearch() }
+                        viewModel.embeddings.queryAttachmentURL = nil
+                        Task { await viewModel.embeddings.runEmbeddingSearch() }
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .font(.caption)
@@ -713,12 +686,12 @@ private struct EmbeddingsSearchHeaderBar: View {
             }
 
             ScoringPipelineBanner(
-                dimension: viewModel.selectedDimension,
-                task: viewModel.effectiveQueryTask,
-                hasQueryMedia: viewModel.queryAttachmentURL != nil,
-                includeSoundtrack: viewModel.loadAudioFromVideo,
-                videoSampling: viewModel.selectedSampling,
-                towersLabel: viewModel.activeQueryTowersLabel
+                dimension: viewModel.embeddings.selectedDimension,
+                task: viewModel.embeddings.effectiveQueryTask,
+                hasQueryMedia: viewModel.embeddings.queryAttachmentURL != nil,
+                includeSoundtrack: viewModel.embeddings.loadAudioFromVideo,
+                videoSampling: viewModel.embeddings.selectedSampling,
+                towersLabel: viewModel.embeddings.activeQueryTowersLabel
             )
         }
         .padding(14)
@@ -729,8 +702,8 @@ private struct EmbeddingsSearchHeaderBar: View {
             allowsMultipleSelection: false
         ) { result in
             if case .success(let urls) = result, let url = urls.first {
-                viewModel.queryAttachmentURL = url
-                Task { await viewModel.runEmbeddingSearch() }
+                viewModel.embeddings.queryAttachmentURL = url
+                Task { await viewModel.embeddings.runEmbeddingSearch() }
             }
         }
     }
@@ -741,21 +714,22 @@ private struct EmbeddingsStatusToolbar: View {
     let onAddFilesOrFolders: () -> Void
 
     var body: some View {
+        @Bindable var embeddings = viewModel.embeddings
         HStack(spacing: 10) {
-            if viewModel.isIndexing || viewModel.isEmbeddingBusy {
+            if viewModel.embeddings.isIndexing || viewModel.embeddings.isEmbeddingBusy {
                 ProgressView()
                     .controlSize(.small)
             }
-            Text(viewModel.embeddingStatusMessage)
+            Text(viewModel.embeddings.embeddingStatusMessage)
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
 
             Spacer()
 
-            if viewModel.isIndexing {
+            if viewModel.embeddings.isIndexing {
                 Button(role: .destructive) {
-                    viewModel.cancelIndexing()
+                    viewModel.embeddings.cancelIndexing()
                 } label: {
                     Label("Stop Indexing", systemImage: "stop.circle.fill")
                         .font(.caption.weight(.semibold))
@@ -772,13 +746,13 @@ private struct EmbeddingsStatusToolbar: View {
             .buttonStyle(.bordered)
             .controlSize(.mini)
 
-            Toggle(isOn: $viewModel.showEvalLabDrawer) {
+            Toggle(isOn: $embeddings.showEvalLabDrawer) {
                 Label("Eval Lab", systemImage: "chart.bar.xaxis")
             }
             .toggleStyle(.button)
             .controlSize(.mini)
 
-            Text("\(viewModel.searchHits.count) results • \(viewModel.artifactCount) indexed")
+            Text("\(viewModel.embeddings.searchHits.count) results • \(viewModel.embeddings.artifactCount) indexed")
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondary)
         }
@@ -793,13 +767,14 @@ private struct EmbeddingsEvalLabDrawer: View {
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     var body: some View {
+        @Bindable var embeddings = viewModel.embeddings
         let contrastStyle = AdaptiveContrastStyle(colorSchemeContrast)
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Label("Quick Pairwise Compare & Embedding Lab", systemImage: "chart.bar.xaxis")
                     .font(.caption.weight(.semibold))
                 Spacer()
-                if viewModel.isRunningEvalLab {
+                if viewModel.embeddings.isRunningEvalLab {
                     Button(role: .destructive) {
                         viewModel.embeddings.cancelActiveEmbeddingRun()
                     } label: {
@@ -835,28 +810,28 @@ private struct EmbeddingsEvalLabDrawer: View {
             }
 
             HStack(spacing: 10) {
-                TextField("Left text", text: $viewModel.compareLeftText)
+                TextField("Left text", text: $embeddings.compareLeftText)
                     .textFieldStyle(.roundedBorder)
                     .font(.caption)
-                TextField("Right text", text: $viewModel.compareRightText)
+                TextField("Right text", text: $embeddings.compareRightText)
                     .textFieldStyle(.roundedBorder)
                     .font(.caption)
                 Button("Compare") {
-                    viewModel.runPairwiseCompare()
+                    viewModel.embeddings.runPairwiseCompare()
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
 
                 Button {
-                    Task { await viewModel.promoteComparePairToRetrievalLab() }
+                    Task { await viewModel.embeddings.promoteComparePairToRetrievalLab() }
                 } label: {
                     Label("Send to Embedding Lab", systemImage: "arrow.right.square")
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
 
-                if let score = viewModel.compareCosineScore {
-                    Text(String(format: "%dd Cosine: %.4f", viewModel.selectedDimension, score))
+                if let score = viewModel.embeddings.compareCosineScore {
+                    Text(String(format: "%dd Cosine: %.4f", viewModel.embeddings.selectedDimension, score))
                         .font(.caption.monospaced().weight(.bold))
                         .foregroundStyle(.tint)
                 }
@@ -874,25 +849,26 @@ struct EmbeddingsSidebarSections: View {
     @State private var showIndexingImporter = false
 
     var body: some View {
+        @Bindable var embeddings = viewModel.embeddings
         Section("Modality Filter") {
             ModalityFilterRow(
                 title: "All Artifacts",
                 icon: "square.grid.2x2",
-                count: viewModel.artifactCount,
-                isSelected: viewModel.selectedKindFilter == nil
+                count: viewModel.embeddings.artifactCount,
+                isSelected: viewModel.embeddings.selectedKindFilter == nil
             ) {
-                viewModel.selectedKindFilter = nil
-                Task { await viewModel.runEmbeddingSearch() }
+                viewModel.embeddings.selectedKindFilter = nil
+                Task { await viewModel.embeddings.runEmbeddingSearch() }
             }
             ForEach(ArtifactKind.allCases) { kind in
                 ModalityFilterRow(
                     title: kind.displayName,
                     icon: kind.systemImage,
-                    count: viewModel.countsByKind[kind] ?? 0,
-                    isSelected: viewModel.selectedKindFilter == kind
+                    count: viewModel.embeddings.countsByKind[kind] ?? 0,
+                    isSelected: viewModel.embeddings.selectedKindFilter == kind
                 ) {
-                    viewModel.selectedKindFilter = kind
-                    Task { await viewModel.runEmbeddingSearch() }
+                    viewModel.embeddings.selectedKindFilter = kind
+                    Task { await viewModel.embeddings.runEmbeddingSearch() }
                 }
             }
         }
@@ -912,18 +888,18 @@ struct EmbeddingsSidebarSections: View {
                 allowsMultipleSelection: true
             ) { result in
                 if case .success(let urls) = result {
-                    viewModel.startIndexing(urls)
+                    viewModel.embeddings.startIndexing(urls)
                 }
             }
 
-            if !viewModel.watchedFolders.isEmpty {
+            if !viewModel.embeddings.watchedFolders.isEmpty {
                 Button {
-                    viewModel.reindexWatchedFolders()
+                    viewModel.embeddings.reindexWatchedFolders()
                 } label: {
                     Label("Re-scan Watched Folders", systemImage: "arrow.clockwise")
                 }
                 .buttonStyle(.plain)
-                .disabled(viewModel.isIndexing)
+                .disabled(viewModel.embeddings.isIndexing)
             }
 
             Button(role: .destructive) {
@@ -932,9 +908,9 @@ struct EmbeddingsSidebarSections: View {
                 Label("Clear Index…", systemImage: "trash")
             }
             .buttonStyle(.plain)
-            .disabled(viewModel.artifactCount == 0 || viewModel.isIndexing)
+            .disabled(viewModel.embeddings.artifactCount == 0 || viewModel.embeddings.isIndexing)
 
-            ForEach(viewModel.watchedFolders) { folder in
+            ForEach(viewModel.embeddings.watchedFolders) { folder in
                 HStack(spacing: 6) {
                     Image(systemName: "folder.fill")
                         .font(.caption)
@@ -950,7 +926,7 @@ struct EmbeddingsSidebarSections: View {
                     }
                     Spacer()
                     Button {
-                        viewModel.removeWatchedFolder(folder)
+                        viewModel.embeddings.removeWatchedFolder(folder)
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .font(.caption)
@@ -963,7 +939,7 @@ struct EmbeddingsSidebarSections: View {
                 }
                 .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                     Button(role: .destructive) {
-                        viewModel.removeWatchedFolder(folder)
+                        viewModel.embeddings.removeWatchedFolder(folder)
                     } label: {
                         Label("Remove", systemImage: "trash")
                     }
@@ -972,26 +948,26 @@ struct EmbeddingsSidebarSections: View {
         }
 
         Section("MLX EmbeddingGemma 2") {
-            Picker("Engine", selection: $viewModel.selectedBackend) {
+            Picker("Engine", selection: $embeddings.selectedBackend) {
                 ForEach(EngineBackend.allCases, id: \.self) { engine in
                     Text(engine.label).tag(engine)
                 }
             }
-            .onChange(of: viewModel.selectedBackend) { _, _ in
-                viewModel.setupEmbeddingCoordinator()
+            .onChange(of: embeddings.selectedBackend) { _, _ in
+                embeddings.setupEmbeddingCoordinator()
             }
 
-            Picker("Matryoshka Dim", selection: $viewModel.selectedDimension) {
+            Picker("Matryoshka Dim", selection: $embeddings.selectedDimension) {
                 Text("768d (Full)").tag(768)
                 Text("512d").tag(512)
                 Text("256d (Fast)").tag(256)
                 Text("128d (Compact)").tag(128)
             }
-            .onChange(of: viewModel.selectedDimension) { _, _ in
-                Task { await viewModel.runEmbeddingSearch() }
+            .onChange(of: embeddings.selectedDimension) { _, _ in
+                Task { await embeddings.runEmbeddingSearch() }
             }
 
-            Picker("Query Task", selection: $viewModel.boundEffectiveQueryTask) {
+            Picker("Query Task", selection: $embeddings.boundEffectiveQueryTask) {
                 Text("Retrieval Query").tag(EmbeddingTask.query)
                 Text("Semantic Similarity").tag(EmbeddingTask.sts)
                 Text("Code Retrieval").tag(EmbeddingTask.codeRetrieval)
@@ -999,33 +975,33 @@ struct EmbeddingsSidebarSections: View {
                 Text("Fact Verification").tag(EmbeddingTask.factVerification)
             }
 
-            Picker("Video Sampling", selection: $viewModel.selectedSampling) {
+            Picker("Video Sampling", selection: $embeddings.selectedSampling) {
                 ForEach(VideoWindowSampling.allCases, id: \.self) { mode in
                     Text(mode.label).tag(mode)
                 }
             }
 
-            Toggle("Include Video Soundtrack", isOn: $viewModel.loadAudioFromVideo)
+            Toggle("Include Video Soundtrack", isOn: $embeddings.loadAudioFromVideo)
 
-            if viewModel.selectedBackend == .heylook {
-                TextField("Server URL", text: $viewModel.embeddingServerURLString)
+            if embeddings.selectedBackend == .heylook {
+                TextField("Server URL", text: $embeddings.embeddingServerURLString)
                     .textFieldStyle(.roundedBorder)
                     .font(.caption)
                     .onSubmit {
-                        viewModel.setupEmbeddingCoordinator()
+                        embeddings.setupEmbeddingCoordinator()
                     }
             } else {
-                TextField("Checkpoint Path", text: $viewModel.checkpointPath)
+                TextField("Checkpoint Path", text: $embeddings.checkpointPath)
                     .textFieldStyle(.roundedBorder)
                     .font(.caption)
                     .onSubmit {
-                        viewModel.setupEmbeddingCoordinator()
+                        embeddings.setupEmbeddingCoordinator()
                     }
             }
         }
 
         Section("Compute Placement (ANE / GPU)") {
-            Picker("Preset", selection: $viewModel.boundComputePreset) {
+            Picker("Preset", selection: $embeddings.boundComputePreset) {
                 ForEach(ComputePreset.allCases, id: \.self) { preset in
                     Text(preset.label).tag(preset)
                 }
@@ -1035,14 +1011,14 @@ struct EmbeddingsSidebarSections: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Picker(
                         component.title,
-                        selection: $viewModel[computeUnitFor: component]
+                        selection: $embeddings[computeUnitFor: component]
                     ) {
                         ForEach(TowerComputeUnit.allCases, id: \.self) { unit in
                             Text(unit.shortBadge).tag(unit)
                         }
                     }
 
-                    if let report = viewModel.aneInspectionReports.first(where: { $0.component == component }) {
+                    if let report = viewModel.embeddings.aneInspectionReports.first(where: { $0.component == component }) {
                         HStack(spacing: 4) {
                             Circle()
                                 .fill(report.isCompiledBundlePresent ? Color.green : Color.orange)
@@ -1061,7 +1037,7 @@ struct EmbeddingsSidebarSections: View {
                 .padding(.vertical, 2)
             }
 
-            ComputeMemorySplitBar(split: viewModel.modelComputeOptions.memorySplitMB)
+            ComputeMemorySplitBar(split: viewModel.embeddings.modelComputeOptions.memorySplitMB)
                 .padding(.vertical, 4)
         }
     }
@@ -1821,14 +1797,14 @@ private struct EmbeddingsCompareMatrixView: View {
                     VStack(alignment: .leading, spacing: 10) {
                         ViewThatFits(in: .horizontal) {
                             HStack {
-                                Text("COMPARE ITEMS (\(embeddings.compareRichItems.count) / \(HeylookWorkbenchViewModel.maxCompareMatrixItems))")
+                                Text("COMPARE ITEMS (\(embeddings.compareRichItems.count) / \(EmbeddingsStudioController.maxCompareMatrixItems))")
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(.secondary)
                                 Spacer()
                                 stagingActionButtons
                             }
                             VStack(alignment: .leading, spacing: 6) {
-                                Text("COMPARE ITEMS (\(embeddings.compareRichItems.count) / \(HeylookWorkbenchViewModel.maxCompareMatrixItems))")
+                                Text("COMPARE ITEMS (\(embeddings.compareRichItems.count) / \(EmbeddingsStudioController.maxCompareMatrixItems))")
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(.secondary)
                                 stagingActionButtons
@@ -1957,7 +1933,9 @@ private struct EmbeddingsCompareMatrixView: View {
         }
     }
 
+    @ViewBuilder
     private func compareHeaderControls(contrastStyle: AdaptiveContrastStyle) -> some View {
+        @Bindable var embeddings = viewModel.embeddings
         HStack(spacing: 8) {
             if !embeddings.availableEmbeddingModels.isEmpty {
                 Picker(
@@ -1976,7 +1954,7 @@ private struct EmbeddingsCompareMatrixView: View {
             }
 
             let dims = embeddings.availableEmbeddingDimensions
-            Picker("Dim", selection: $viewModel.compareMatrixDimension) {
+            Picker("Dim", selection: $embeddings.compareMatrixDimension) {
                 ForEach(dims, id: \.self) { d in
                     Text("\(d)d").tag(d)
                 }
@@ -1985,14 +1963,14 @@ private struct EmbeddingsCompareMatrixView: View {
             .frame(maxWidth: 220)
 
             Toggle(
-                viewModel.compareAsymmetricMode ? "Asymmetric" : "Per-Item / STS",
-                isOn: $viewModel.compareAsymmetricMode
+                embeddings.compareAsymmetricMode ? "Asymmetric" : "Per-Item / STS",
+                isOn: $embeddings.compareAsymmetricMode
             )
             .toggleStyle(.button)
             .controlSize(.small)
 
             Button {
-                Task { await viewModel.promoteComparePairToRetrievalLab() }
+                Task { await viewModel.embeddings.promoteComparePairToRetrievalLab() }
             } label: {
                 Label("Send to Embedding Lab", systemImage: "arrow.right.square")
             }
@@ -2009,7 +1987,7 @@ private struct EmbeddingsCompareMatrixView: View {
             .controlSize(.small)
             .disabled(embeddings.compareMatrixScores.count < 2)
 
-            if viewModel.isEmbeddingBusy {
+            if viewModel.embeddings.isEmbeddingBusy {
                 Button(role: .destructive) {
                     embeddings.cancelActiveEmbeddingRun()
                 } label: {
@@ -2020,7 +1998,7 @@ private struct EmbeddingsCompareMatrixView: View {
                 .controlSize(.small)
             } else {
                 Button {
-                    Task { await viewModel.runCompareMatrix() }
+                    Task { await viewModel.embeddings.runCompareMatrix() }
                 } label: {
                     Label("Compute Matrix", systemImage: "square.grid.3x3.fill")
                 }
@@ -2040,7 +2018,7 @@ private struct EmbeddingsCompareMatrixView: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .disabled(embeddings.compareRichItems.count >= HeylookWorkbenchViewModel.maxCompareMatrixItems)
+            .disabled(embeddings.compareRichItems.count >= EmbeddingsStudioController.maxCompareMatrixItems)
 
             Button {
                 pendingBlockTargetItemID = nil
@@ -2050,7 +2028,7 @@ private struct EmbeddingsCompareMatrixView: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .disabled(embeddings.compareRichItems.count >= HeylookWorkbenchViewModel.maxCompareMatrixItems)
+            .disabled(embeddings.compareRichItems.count >= EmbeddingsStudioController.maxCompareMatrixItems)
         }
     }
 
@@ -2077,8 +2055,8 @@ private struct EmbeddingsCompareMatrixView: View {
             VStack(alignment: .leading, spacing: 6) {
                 ForEach(Array(embeddings.compareRankedMatchesToItem1.enumerated()), id: \.element.index) { rankIdx, match in
                     Button {
-                        viewModel.selectedCompareCellRow = 0
-                        viewModel.selectedCompareCellCol = match.index
+                        viewModel.embeddings.selectedCompareCellRow = 0
+                        viewModel.embeddings.selectedCompareCellCol = match.index
                     } label: {
                         HStack(spacing: 8) {
                             Text("#\(rankIdx + 1)")
@@ -2531,11 +2509,11 @@ private struct CompareMatrixHeatmapGridView: View {
 
     var body: some View {
         let items = viewModel.embeddings.compareRichItems
-        let scores = viewModel.compareMatrixScores
+        let scores = viewModel.embeddings.compareMatrixScores
         ScrollView([.horizontal, .vertical]) {
             Grid(horizontalSpacing: 4, verticalSpacing: 4) {
                 GridRow {
-                    Text(viewModel.compareAsymmetricMode ? "Row (Q) \\ Col (D)" : "Item \\ Item")
+                    Text(viewModel.embeddings.compareAsymmetricMode ? "Row (Q) \\ Col (D)" : "Item \\ Item")
                         .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
                         .foregroundStyle(.secondary)
                         .frame(width: 108, alignment: .leading)
@@ -2547,7 +2525,7 @@ private struct CompareMatrixHeatmapGridView: View {
                             .lineLimit(1)
                             .frame(width: 66)
                             .help(colItem.primaryFileURL?.lastPathComponent ?? colItem.textSummary)
-                            .foregroundStyle(cIdx == viewModel.selectedCompareCellCol ? Color.accentColor : .secondary)
+                            .foregroundStyle(cIdx == viewModel.embeddings.selectedCompareCellCol ? Color.accentColor : .secondary)
                     }
                 }
 
@@ -2557,15 +2535,15 @@ private struct CompareMatrixHeatmapGridView: View {
                             .font(.system(size: 10, weight: .semibold))
                             .lineLimit(1)
                             .frame(width: 108, alignment: .leading)
-                            .foregroundStyle(rIdx == viewModel.selectedCompareCellRow ? Color.accentColor : .primary)
+                            .foregroundStyle(rIdx == viewModel.embeddings.selectedCompareCellRow ? Color.accentColor : .primary)
 
                         ForEach(0..<items.count, id: \.self) { cIdx in
                             CompareMatrixCellButton(
                                 score: scores[rIdx][cIdx],
-                                isSelected: rIdx == viewModel.selectedCompareCellRow && cIdx == viewModel.selectedCompareCellCol,
+                                isSelected: rIdx == viewModel.embeddings.selectedCompareCellRow && cIdx == viewModel.embeddings.selectedCompareCellCol,
                                 onSelect: {
-                                    viewModel.selectedCompareCellRow = rIdx
-                                    viewModel.selectedCompareCellCol = cIdx
+                                    viewModel.embeddings.selectedCompareCellRow = rIdx
+                                    viewModel.embeddings.selectedCompareCellCol = cIdx
                                 }
                             )
                         }
@@ -2622,9 +2600,9 @@ private struct CompareSelectedPairProfileCard: View {
     var body: some View {
         let items = viewModel.embeddings.compareRichItems
         let count = max(1, items.count)
-        let r = min(max(0, viewModel.selectedCompareCellRow), count - 1)
-        let c = min(max(0, viewModel.selectedCompareCellCol), count - 1)
-        let dimScores = viewModel.scoresAcrossDimensionsForCompareCell(row: r, col: c)
+        let r = min(max(0, viewModel.embeddings.selectedCompareCellRow), count - 1)
+        let c = min(max(0, viewModel.embeddings.selectedCompareCellCol), count - 1)
+        let dimScores = viewModel.embeddings.scoresAcrossDimensionsForCompareCell(row: r, col: c)
         let rowVec = viewModel.embeddings.inspectCompareVector(itemIndex: r, useColumnVector: false)
         let colVec = viewModel.embeddings.inspectCompareVector(itemIndex: c, useColumnVector: true)
 
@@ -2639,13 +2617,13 @@ private struct CompareSelectedPairProfileCard: View {
             ForEach(dimScores, id: \.dim) { entry in
                 HStack(spacing: 8) {
                     Text("\(entry.dim)d")
-                        .font(.system(size: 10.5, weight: entry.dim == viewModel.compareMatrixDimension ? .bold : .regular, design: .monospaced))
+                        .font(.system(size: 10.5, weight: entry.dim == viewModel.embeddings.compareMatrixDimension ? .bold : .regular, design: .monospaced))
                         .frame(width: 36, alignment: .leading)
                     GeometryReader { geo in
                         ZStack(alignment: .leading) {
                             Capsule().fill(Color.secondary.opacity(0.15))
                             Capsule()
-                                .fill(entry.dim == viewModel.compareMatrixDimension ? Color.accentColor : Color.teal)
+                                .fill(entry.dim == viewModel.embeddings.compareMatrixDimension ? Color.accentColor : Color.teal)
                                 .frame(width: max(4, geo.size.width * CGFloat(max(0, min(1, entry.score)))))
                         }
                     }
@@ -2660,14 +2638,14 @@ private struct CompareSelectedPairProfileCard: View {
                 Divider()
                 rawVectorPreview(title: "Row #\(r + 1) (\(rowVec.label))", inspection: rowVec)
             }
-            if let colVec, r != c || viewModel.compareAsymmetricMode {
+            if let colVec, r != c || viewModel.embeddings.compareAsymmetricMode {
                 rawVectorPreview(title: "Col #\(c + 1) (\(colVec.label))", inspection: colVec)
             }
 
             Divider()
 
             Button {
-                Task { await viewModel.sendComparePairToLab(row: r, col: c) }
+                Task { await viewModel.embeddings.sendComparePairToLab(row: r, col: c) }
             } label: {
                 Label("Send Pair to Embedding Lab", systemImage: "chart.bar.doc.horizontal")
                     .frame(maxWidth: .infinity)
@@ -2677,8 +2655,8 @@ private struct CompareSelectedPairProfileCard: View {
 
             HStack(spacing: 8) {
                 Button {
-                    onCopyText(viewModel.compareMatrixCSV())
-                    viewModel.statusBanner = "Copied \(viewModel.compareMatrixDimension)d similarity matrix as CSV."
+                    onCopyText(viewModel.embeddings.compareMatrixCSV())
+                    viewModel.statusBanner = "Copied \(viewModel.embeddings.compareMatrixDimension)d similarity matrix as CSV."
                 } label: {
                     Label("Copy CSV", systemImage: "tablecells")
                 }
@@ -3029,7 +3007,7 @@ private struct EmbeddingsMultiConfigLabView: View {
             .controlSize(.small)
             .disabled(embeddings.labSweepResults.isEmpty)
 
-            if viewModel.isRunningEvalLab {
+            if viewModel.embeddings.isRunningEvalLab {
                 Button(role: .destructive) {
                     embeddings.cancelActiveEmbeddingRun()
                 } label: {

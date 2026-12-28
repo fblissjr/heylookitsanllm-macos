@@ -24,7 +24,8 @@ struct ModelsInspectorSurface: View {
     private var modelsPerf: ModelsAndPerfController { viewModel.modelsPerf }
 
     var body: some View {
-        let filteredModels = viewModel.filteredModels
+        @Bindable var modelsPerf = viewModel.modelsPerf
+        let filteredModels = modelsPerf.filteredModels
         let contrastStyle = AdaptiveContrastStyle(colorSchemeContrast)
         let isCompact = horizontalSizeClass == .compact
 
@@ -100,7 +101,7 @@ struct ModelsInspectorSurface: View {
                     GlassEffectContainer(spacing: 10) {
                         HStack(spacing: 10) {
                             Button("Re-scan Models") {
-                                Task { await viewModel.rescanConfiguredModels() }
+                                Task { await viewModel.modelsPerf.rescanConfiguredModels() }
                             }
                             .buttonStyle(.glassProminent)
                             .controlSize(.small)
@@ -131,13 +132,13 @@ struct ModelsInspectorSurface: View {
         .task {
             await modelsPerf.loadScanConfig()
         }
-        .sheet(item: $viewModel.editingSidecarModel) { model in
+        .sheet(item: $modelsPerf.editingSidecarModel) { model in
             ModelConfigEditorSheet(viewModel: viewModel, model: model)
         }
-        .sheet(isPresented: $viewModel.showMLXConverterSheet) {
+        .sheet(isPresented: $modelsPerf.showMLXConverterSheet) {
             MLXModelConverterSheet(
                 viewModel: viewModel,
-                initialModel: viewModel.convertingSourceModel
+                initialModel: modelsPerf.convertingSourceModel
             )
         }
         .fileImporter(
@@ -148,7 +149,7 @@ struct ModelsInspectorSurface: View {
             if case .success(let urls) = result {
                 Task {
                     for url in urls {
-                        await viewModel.addModelScanFolder(url)
+                        await modelsPerf.addModelScanFolder(url)
                     }
                 }
             }
@@ -173,7 +174,7 @@ private struct ModelsTopActionBar: View {
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.secondary)
 
-                if let remote = viewModel.connectedRemoteServerURL {
+                if let remote = viewModel.modelsPerf.connectedRemoteServerURL {
                     Label("REMOTE: \(remote)", systemImage: "network")
                         .font(.caption2.monospaced().weight(.semibold))
                         .padding(.horizontal, 6)
@@ -191,9 +192,9 @@ private struct ModelsTopActionBar: View {
                         .foregroundStyle(.orange)
                 }
 
-                if let filter = viewModel.selectedProviderFilter {
+                if let filter = viewModel.modelsPerf.selectedProviderFilter {
                     Button {
-                        viewModel.selectedProviderFilter = nil
+                        viewModel.modelsPerf.selectedProviderFilter = nil
                     } label: {
                         HStack(spacing: 4) {
                             Text(filter.displayName)
@@ -218,8 +219,8 @@ private struct ModelsTopActionBar: View {
                     .disabled(HeylookConfig.isModelConfigReadOnly)
 
                     Button {
-                        viewModel.convertingSourceModel = nil
-                        viewModel.showMLXConverterSheet = true
+                        viewModel.modelsPerf.convertingSourceModel = nil
+                        viewModel.modelsPerf.showMLXConverterSheet = true
                     } label: {
                         Label("Quantize / Convert MLX…", systemImage: "cube.transparent")
                     }
@@ -228,7 +229,7 @@ private struct ModelsTopActionBar: View {
                 }
 
                 Button {
-                    Task { await viewModel.rescanConfiguredModels() }
+                    Task { await viewModel.modelsPerf.rescanConfiguredModels() }
                 } label: {
                     Label("Re-scan", systemImage: "arrow.clockwise")
                 }
@@ -236,13 +237,13 @@ private struct ModelsTopActionBar: View {
                 .controlSize(.small)
 
                 Button {
-                    let hasLoaded = viewModel.registeredModels.contains(where: \.isLoaded)
-                        || !viewModel.schedulerMetrics.loadedGPUModels.isEmpty
-                        || !viewModel.schedulerMetrics.loadedANEModels.isEmpty
+                    let hasLoaded = viewModel.modelsPerf.registeredModels.contains(where: \.isLoaded)
+                        || !viewModel.modelsPerf.schedulerMetrics.loadedGPUModels.isEmpty
+                        || !viewModel.modelsPerf.schedulerMetrics.loadedANEModels.isEmpty
                     if hasLoaded {
                         viewModel.pendingConfirmation = .unloadAllModels
                     } else {
-                        Task { await viewModel.unloadAllModels() }
+                        Task { await viewModel.modelsPerf.unloadAllModels() }
                     }
                 } label: {
                     Label("Unload All Models…", systemImage: "eject.circle")
@@ -270,7 +271,7 @@ private struct WatchFoldersSectionView: View {
     }
 
     var body: some View {
-        let activeFolders = modelsPerf.scanConfig?.folders ?? viewModel.config.scanFolders
+        let activeFolders = modelsPerf.scanConfig?.folders ?? viewModel.modelsPerf.config.scanFolders
         let activeInterval = modelsPerf.scanConfig?.scanIntervalSeconds ?? modelsPerf.scanIntervalDraft
 
         VStack(alignment: .leading, spacing: 6) {
@@ -318,7 +319,7 @@ private struct WatchFoldersSectionView: View {
                                         .lineLimit(1)
                                     if !isLocalReadOnly && modelsPerf.activeRemoteBackend == nil {
                                         Button {
-                                            Task { await viewModel.removeModelScanFolder(folder) }
+                                            Task { await viewModel.modelsPerf.removeModelScanFolder(folder) }
                                         } label: {
                                             Image(systemName: "xmark.circle.fill")
                                                 .font(.caption2)
@@ -465,7 +466,7 @@ private struct ModelRegistryRowView: View {
 
     private var effectiveOrigin: AdminModelWireRow.ConfigOrigin {
         if let adminRow { return adminRow.source }
-        return viewModel.hasSidecarFileOnDisk(for: model) ? .config : .discovered
+        return viewModel.modelsPerf.hasSidecarFileOnDisk(for: model) ? .config : .discovered
     }
 
     private var effectiveContract: EngineContract? {
@@ -478,10 +479,10 @@ private struct ModelRegistryRowView: View {
     }
 
     var body: some View {
-        let isLoading = viewModel.loadingModelIDs.contains(model.modelID)
-        let isSelected = viewModel.selectedModelID == model.modelID
+        let isLoading = viewModel.modelsPerf.loadingModelIDs.contains(model.modelID)
+        let isSelected = viewModel.modelsPerf.selectedModelID == model.modelID
         let isPureEmbedding = model.supportsEmbeddings.value
-        let fit = viewModel.assessModelRAMFit(model)
+        let fit = viewModel.modelsPerf.assessModelRAMFit(model)
         let fitGateReason = !model.isLoaded ? modelsPerf.fitGateReasonsByModelID[model.modelID] : nil
         let fitBadge: (label: String, color: Color) = {
             if fitGateReason != nil || !fit.fitsInMemory {
@@ -715,7 +716,7 @@ private struct ModelRegistryRowView: View {
         HStack(spacing: 6) {
             // Load/Unload remains FIRST action (`models.js` invariant)
             Button {
-                Task { await viewModel.toggleModelLoaded(model) }
+                Task { await viewModel.modelsPerf.toggleModelLoaded(model) }
             } label: {
                 if isLoading {
                     HStack(spacing: 4) {
@@ -732,7 +733,7 @@ private struct ModelRegistryRowView: View {
             .help(fitGateReason ?? (model.isLoaded ? "Unload model and release memory" : "Load & warm 1-token JIT"))
 
             Button {
-                viewModel.editingSidecarModel = model
+                viewModel.modelsPerf.editingSidecarModel = model
             } label: {
                 Label("Configure…", systemImage: "slider.horizontal.3")
             }
@@ -743,7 +744,7 @@ private struct ModelRegistryRowView: View {
                 Menu {
                     ForEach(Self.quickContextPresets, id: \.self) { size in
                         Button {
-                            Task { await viewModel.applyQuickContextSize(size, for: model) }
+                            Task { await viewModel.modelsPerf.applyQuickContextSize(size, for: model) }
                         } label: {
                             HStack {
                                 Text("\(size / 1024)k (\(size) tokens)")
@@ -769,15 +770,15 @@ private struct ModelRegistryRowView: View {
             }
 
             Button(model.isPinned ? "Unpin" : "Pin") {
-                Task { await viewModel.toggleModelPin(model) }
+                Task { await viewModel.modelsPerf.toggleModelPin(model) }
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
 
             if effectiveProvider == .mlx && modelsPerf.activeRemoteBackend == nil {
                 Button {
-                    viewModel.convertingSourceModel = model
-                    viewModel.showMLXConverterSheet = true
+                    viewModel.modelsPerf.convertingSourceModel = model
+                    viewModel.modelsPerf.showMLXConverterSheet = true
                 } label: {
                     Label("Quantize…", systemImage: "cube.transparent")
                 }
@@ -795,7 +796,7 @@ private struct ModelRegistryRowView: View {
                     .help("Embedding models run on the Embeddings & ANE surface and /v1/embeddings")
             } else {
                 Button(isSelected ? "Active" : "Select") {
-                    viewModel.selectGenerationModel(model.modelID)
+                    viewModel.chat.selectGenerationModel(model.modelID)
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
@@ -1658,7 +1659,7 @@ private struct MLXModelConverterSheet: View {
                         }
                     }
                 )
-                await viewModel.rescanConfiguredModels()
+                await viewModel.modelsPerf.rescanConfiguredModels()
                 isConverting = false
                 progressMessage = "Completed: wrote \(weights.count) quantized .safetensors shard(s) to \(dstURL.lastPathComponent)."
             } catch {
@@ -1705,7 +1706,7 @@ private struct ModelConfigEditorSheet: View {
     private var modelsPerf: ModelsAndPerfController { viewModel.modelsPerf }
 
     private var liveModel: EngineDescription {
-        viewModel.registeredModels.first(where: { $0.modelID == model.modelID }) ?? model
+        viewModel.modelsPerf.registeredModels.first(where: { $0.modelID == model.modelID }) ?? model
     }
 
     private var adminRow: AdminModelWireRow? {
@@ -1753,9 +1754,10 @@ private struct ModelConfigEditorSheet: View {
     }
 
     var body: some View {
+        @Bindable var modelsPerf = viewModel.modelsPerf
         let contrastStyle = AdaptiveContrastStyle(colorSchemeContrast)
         let isCompact = horizontalSizeClass == .compact
-        let origin = adminRow?.source ?? (viewModel.hasSidecarFileOnDisk(for: liveModel) ? .config : .discovered)
+        let origin = adminRow?.source ?? (viewModel.modelsPerf.hasSidecarFileOnDisk(for: liveModel) ? .config : .discovered)
         let staleSet = Set(liveModel.isLoaded ? (adminRow?.staleReloadFields ?? []) : [])
 
         VStack(alignment: .leading, spacing: 12) {
@@ -2010,7 +2012,7 @@ private struct ModelConfigEditorSheet: View {
                 .buttonStyle(.borderedProminent)
                 .tint(.orange)
                 .controlSize(.small)
-                .disabled(viewModel.loadingModelIDs.contains(model.modelID))
+                .disabled(viewModel.modelsPerf.loadingModelIDs.contains(model.modelID))
             }
         }
     }
@@ -2038,7 +2040,7 @@ private struct ModelConfigEditorSheet: View {
 
     private func hasRemovableOverrides(origin: AdminModelWireRow.ConfigOrigin) -> Bool {
         if !isRemoteModel {
-            return viewModel.hasSidecarFileOnDisk(for: liveModel)
+            return viewModel.modelsPerf.hasSidecarFileOnDisk(for: liveModel)
         }
         return origin == .config && !(adminRow?.config.isEmpty ?? true)
     }
@@ -2059,7 +2061,7 @@ private struct ModelConfigEditorSheet: View {
         if let row = adminRow {
             savedBaseline = row.config
         } else if !isRemoteModel {
-            savedBaseline = viewModel.loadSidecarConfig(for: liveModel).toExplicitJSONDictionary()
+            savedBaseline = viewModel.modelsPerf.loadSidecarConfig(for: liveModel).toExplicitJSONDictionary()
         } else {
             savedBaseline = [:]
         }
@@ -2201,7 +2203,7 @@ private struct ModelConfigEditorSheet: View {
 
     private func removeAllOverrides() async {
         if !isRemoteModel {
-            await viewModel.saveModelSidecar(ModelSidecarConfig(), for: liveModel)
+            await viewModel.modelsPerf.saveModelSidecar(ModelSidecarConfig(), for: liveModel)
             modelsPerf.configDraftsByModelID.removeValue(forKey: model.modelID)
             savedBaseline = [:]
             configStatusNote = "Removed model.heylook.toml overrides."
@@ -2809,7 +2811,7 @@ private struct ChatTemplateInspectorView: View {
                 } else {
                     modelsPerf.templateDraftsByModelID[model.modelID] = next
                 }
-                syntaxError = viewModel.validateJinjaTemplateSyntax(next)
+                syntaxError = viewModel.modelsPerf.validateJinjaTemplateSyntax(next)
             }
         )
     }
@@ -3115,7 +3117,7 @@ private struct ChatTemplateInspectorView: View {
                                 } else {
                                     Button("Start an override from this") {
                                         modelsPerf.templateDraftsByModelID[model.modelID] = src.template
-                                        syntaxError = viewModel.validateJinjaTemplateSyntax(src.template)
+                                        syntaxError = viewModel.modelsPerf.validateJinjaTemplateSyntax(src.template)
                                         statusBanner = normalizeEOL(src.template) == normalizeEOL(serverBaselineBody)
                                             ? "\(src.source) is identical to what the editor holds; edit it to save an override."
                                             : "Editing a copy of \(src.source). Save to write this model's override."
@@ -3184,7 +3186,7 @@ private struct ChatTemplateInspectorView: View {
         statusBanner = "Saving template…"
         defer { isSaving = false }
         do {
-            let saved = try await viewModel.saveChatTemplateOverride(currentBody, for: model)
+            let saved = try await viewModel.modelsPerf.saveChatTemplateOverride(currentBody, for: model)
             templateState = saved
             let baseline = saved.hasOverride ? (saved.overrideTemplate ?? saved.template) : saved.template
             onLoadedBaselineChanged(baseline, true)
@@ -3203,7 +3205,7 @@ private struct ChatTemplateInspectorView: View {
         isSaving = true
         statusBanner = "Reverting override…"
         defer { isSaving = false }
-        let reverted = await viewModel.revertChatTemplateOverride(for: model)
+        let reverted = await viewModel.modelsPerf.revertChatTemplateOverride(for: model)
         templateState = reverted
         let baseline = reverted.hasOverride ? (reverted.overrideTemplate ?? reverted.template) : reverted.template
         onLoadedBaselineChanged(baseline, true)
@@ -3297,6 +3299,7 @@ struct PerfServerSurface: View {
     }()
 
     var body: some View {
+        @Bindable var modelsPerf = viewModel.modelsPerf
         let contrastStyle = AdaptiveContrastStyle(colorSchemeContrast)
 
         Form {
@@ -3324,7 +3327,7 @@ struct PerfServerSurface: View {
                     Button {
                         Task {
                             await modelsPerf.refreshMetrics(forceRefresh: true)
-                            viewModel.refreshPerfAndObservability()
+                            viewModel.modelsPerf.refreshPerfAndObservability()
                             await modelsPerf.loadOperationalConfigAndDiskLogs()
                         }
                     } label: {
@@ -3337,24 +3340,24 @@ struct PerfServerSurface: View {
                 LabeledContent("Physical Unified RAM") {
                     Text(String(
                         format: "%.1f GB used • %.1f GB avail • %.1f GB total",
-                        viewModel.memorySnapshot.ramUsedGB,
-                        viewModel.memorySnapshot.ramAvailableGB,
-                        viewModel.memorySnapshot.totalPhysicalRAMGB
+                        viewModel.modelsPerf.memorySnapshot.ramUsedGB,
+                        viewModel.modelsPerf.memorySnapshot.ramAvailableGB,
+                        viewModel.modelsPerf.memorySnapshot.totalPhysicalRAMGB
                     ))
                     .font(.caption.monospaced().weight(.semibold))
                 }
                 LabeledContent("Metal Working Set / Allocated / RSS / CPU") {
                     Text(String(
                         format: "%.1f GB max • %d MB Metal • %d MB RSS • %.1f%% CPU",
-                        viewModel.memorySnapshot.metalRecommendedMaxWorkingSetGB,
-                        viewModel.memorySnapshot.metalCurrentAllocatedMB,
-                        viewModel.memorySnapshot.processResidentMB,
-                        viewModel.memorySnapshot.cpuPercent
+                        viewModel.modelsPerf.memorySnapshot.metalRecommendedMaxWorkingSetGB,
+                        viewModel.modelsPerf.memorySnapshot.metalCurrentAllocatedMB,
+                        viewModel.modelsPerf.memorySnapshot.processResidentMB,
+                        viewModel.modelsPerf.memorySnapshot.cpuPercent
                     ))
                     .font(.caption.monospaced().weight(.semibold))
                 }
                 LabeledContent("Resident GPU / ANE Models") {
-                    Text("\(viewModel.schedulerMetrics.loadedGPUModels.count) GPU • \(viewModel.schedulerMetrics.loadedANEModels.count) ANE")
+                    Text("\(viewModel.modelsPerf.schedulerMetrics.loadedGPUModels.count) GPU • \(viewModel.modelsPerf.schedulerMetrics.loadedANEModels.count) ANE")
                         .font(.subheadline.monospaced().weight(.semibold))
                 }
 
@@ -3368,30 +3371,30 @@ struct PerfServerSurface: View {
                     }
                 }
             } header: {
-                Text("System & Per-Loaded-Model Telemetry (\(viewModel.memorySnapshot.deviceName))")
+                Text("System & Per-Loaded-Model Telemetry (\(viewModel.modelsPerf.memorySnapshot.deviceName))")
             }
 
             // 2. Lifecycle Reclamation & GGUF Port Pool
             Section {
                 LabeledContent("Active llama-server Subprocesses") {
-                    Text("\(viewModel.activeSubprocessCount)")
+                    Text("\(viewModel.modelsPerf.activeSubprocessCount)")
                         .font(.subheadline.monospaced().weight(.semibold))
-                        .foregroundStyle(viewModel.activeSubprocessCount > 0 ? .orange : .green)
+                        .foregroundStyle(viewModel.modelsPerf.activeSubprocessCount > 0 ? .orange : .green)
                 }
                 LabeledContent("Allocated GGUF Loopback Ports") {
-                    if viewModel.sortedActiveGGUFPorts.isEmpty {
+                    if viewModel.modelsPerf.sortedActiveGGUFPorts.isEmpty {
                         Text("None (18080+ free)")
                             .font(.caption.monospaced().weight(.medium))
                             .foregroundStyle(.secondary)
                     } else {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 6) {
-                                ForEach(viewModel.sortedActiveGGUFPorts, id: \.self) { allocation in
+                                ForEach(viewModel.modelsPerf.sortedActiveGGUFPorts, id: \.self) { allocation in
                                     HStack(spacing: 4) {
                                         Text(allocation)
                                             .font(.caption2.monospaced().weight(.medium))
                                         Button("Unload") {
-                                            Task { await viewModel.unloadGGUFAllocation(allocation) }
+                                            Task { await viewModel.modelsPerf.unloadGGUFAllocation(allocation) }
                                         }
                                         .buttonStyle(.bordered)
                                         .controlSize(.mini)
@@ -3403,13 +3406,13 @@ struct PerfServerSurface: View {
                 }
                 LabeledContent("Memory & Subprocess Reclamation") {
                     Button("Unload All & Reclaim Memory…", role: .destructive) {
-                        let hasLoaded = viewModel.registeredModels.contains(where: \.isLoaded)
-                            || !viewModel.schedulerMetrics.loadedGPUModels.isEmpty
-                            || !viewModel.schedulerMetrics.loadedANEModels.isEmpty
+                        let hasLoaded = viewModel.modelsPerf.registeredModels.contains(where: \.isLoaded)
+                            || !viewModel.modelsPerf.schedulerMetrics.loadedGPUModels.isEmpty
+                            || !viewModel.modelsPerf.schedulerMetrics.loadedANEModels.isEmpty
                         if hasLoaded {
                             viewModel.pendingConfirmation = .unloadAllModels
                         } else {
-                            Task { await viewModel.unloadAllModels() }
+                            Task { await viewModel.modelsPerf.unloadAllModels() }
                         }
                     }
                     .buttonStyle(.borderedProminent)
@@ -3424,11 +3427,11 @@ struct PerfServerSurface: View {
             }
 
             // 3. ANE Tower Compute Plan (when populated)
-            if !viewModel.aneInspectionReports.isEmpty {
+            if !viewModel.embeddings.aneInspectionReports.isEmpty {
                 Section("ANE Tower Compute Plan (EmbeddingGemma 2 MLComputePlan)") {
                     ForEach(EmbeddingComponent.allCases) { component in
-                        if let report = viewModel.aneInspectionReports.first(where: { $0.component == component }) {
-                            let unitBadge = viewModel[computeUnitFor: component].shortBadge
+                        if let report = viewModel.embeddings.aneInspectionReports.first(where: { $0.component == component }) {
+                            let unitBadge = viewModel.embeddings[computeUnitFor: component].shortBadge
                             let residencyPct = Int((report.aneResidencyFraction * 100).rounded())
                             let summaryText = report.isCompiledBundlePresent
                                 ? "\(residencyPct)% ANE ops (\(unitBadge))"
@@ -3450,7 +3453,7 @@ struct PerfServerSurface: View {
             // 4. 3 Performance Profile Tables (`1h` / `6h` / `24h` / `7d`)
             Section {
                 HStack {
-                    Picker("Time Window", selection: $viewModel.selectedPerfWindow) {
+                    Picker("Time Window", selection: $modelsPerf.selectedPerfWindow) {
                         ForEach(PerfTimeWindow.allCases) { window in
                             Text(window.label).tag(window)
                         }
@@ -3461,7 +3464,7 @@ struct PerfServerSurface: View {
                     Spacer()
 
                     Button {
-                        viewModel.refreshPerfAndObservability()
+                        viewModel.modelsPerf.refreshPerfAndObservability()
                     } label: {
                         Label("Refresh Profile", systemImage: "arrow.clockwise")
                     }
@@ -3469,7 +3472,7 @@ struct PerfServerSurface: View {
                     .controlSize(.small)
                 }
 
-                if let profile = viewModel.perfProfileSummary,
+                if let profile = viewModel.modelsPerf.perfProfileSummary,
                    (profile.sampleCount > 0 || !profile.cache.isEmpty || !profile.trends.isEmpty || profile.timingBreakdown.contains(where: { $0.count > 0 })) {
                     let cacheRatio = profile.totalPromptTokens > 0
                         ? (Double(profile.totalCachedTokens) / Double(profile.totalPromptTokens)) * 100.0
@@ -3495,12 +3498,12 @@ struct PerfServerSurface: View {
                         RecentTrendsTableView(rows: Array(profile.trends.suffix(8)), contrastStyle: contrastStyle)
                     }
                 } else {
-                    Text("No persisted turn statistics recorded in SQLite within the \(viewModel.selectedPerfWindow.label) window yet.")
+                    Text("No persisted turn statistics recorded in SQLite within the \(viewModel.modelsPerf.selectedPerfWindow.label) window yet.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
             } header: {
-                Text("Performance Profile (/v1/performance/profile/\(viewModel.selectedPerfWindow.rawValue))")
+                Text("Performance Profile (/v1/performance/profile/\(viewModel.modelsPerf.selectedPerfWindow.rawValue))")
             }
 
             // 5. Embedded Server & Bonjour UI Truth
@@ -3509,7 +3512,7 @@ struct PerfServerSurface: View {
                     VStack(alignment: .trailing, spacing: 4) {
                         HStack(spacing: 8) {
                             Circle()
-                                .fill(viewModel.isServerRunning ? Color.green : Color.secondary)
+                                .fill(viewModel.modelsPerf.isServerRunning ? Color.green : Color.secondary)
                                 .frame(width: 8, height: 8)
                             Text(modelsPerf.isServerLANReachable ? "LAN + BONJOUR" : "LOCALHOST ONLY")
                                 .font(.system(size: 9.5, weight: .bold, design: .monospaced))
@@ -3520,8 +3523,8 @@ struct PerfServerSurface: View {
                                     in: Capsule()
                                 )
                                 .foregroundStyle(modelsPerf.isServerLANReachable ? .blue : .orange)
-                            Button(viewModel.isServerRunning ? "Stop Server" : "Start Server") {
-                                Task { await viewModel.toggleServer() }
+                            Button(viewModel.modelsPerf.isServerRunning ? "Stop Server" : "Start Server") {
+                                Task { await viewModel.modelsPerf.toggleServer() }
                             }
                             .buttonStyle(.borderedProminent)
                             .controlSize(.small)
@@ -3544,14 +3547,14 @@ struct PerfServerSurface: View {
             Section("Bonjour (_heylook._tcp) Discovery & Remote Heylook Server") {
                 LabeledContent("LAN Discovery") {
                     HStack(spacing: 8) {
-                        Text(viewModel.isBrowsingBonjour ? "Scanning LAN for _heylook._tcp peers…" : "Idle")
+                        Text(viewModel.modelsPerf.isBrowsingBonjour ? "Scanning LAN for _heylook._tcp peers…" : "Idle")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                        Button(viewModel.isBrowsingBonjour ? "Stop Scan" : "Scan Bonjour") {
-                            if viewModel.isBrowsingBonjour {
-                                viewModel.stopBonjourDiscovery()
+                        Button(viewModel.modelsPerf.isBrowsingBonjour ? "Stop Scan" : "Scan Bonjour") {
+                            if viewModel.modelsPerf.isBrowsingBonjour {
+                                viewModel.modelsPerf.stopBonjourDiscovery()
                             } else {
-                                viewModel.startBonjourDiscovery()
+                                viewModel.modelsPerf.startBonjourDiscovery()
                             }
                         }
                         .buttonStyle(.bordered)
@@ -3559,10 +3562,10 @@ struct PerfServerSurface: View {
                     }
                 }
 
-                ForEach(viewModel.discoveredServers) { peer in
+                ForEach(viewModel.modelsPerf.discoveredServers) { peer in
                     LabeledContent {
                         Button("Connect") {
-                            Task { await viewModel.connectToRemoteServer(peer.baseURLString) }
+                            Task { await viewModel.modelsPerf.connectToRemoteServer(peer.baseURLString) }
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.mini)
@@ -3580,11 +3583,11 @@ struct PerfServerSurface: View {
                 }
 
                 HStack(spacing: 8) {
-                    TextField("http://mac-studio.local:8000 or Tailscale URL", text: $viewModel.remoteServerURLString)
+                    TextField("http://mac-studio.local:8000 or Tailscale URL", text: $modelsPerf.remoteServerURLString)
                         .textFieldStyle(.roundedBorder)
                         .font(.caption.monospaced())
                     Button("Connect Remote") {
-                        Task { await viewModel.connectToRemoteServer(viewModel.remoteServerURLString) }
+                        Task { await viewModel.modelsPerf.connectToRemoteServer(viewModel.modelsPerf.remoteServerURLString) }
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
@@ -3596,7 +3599,7 @@ struct PerfServerSurface: View {
                         .foregroundStyle(.red)
                 }
 
-                if let connected = viewModel.connectedRemoteServerURL {
+                if let connected = viewModel.modelsPerf.connectedRemoteServerURL {
                     HStack(spacing: 8) {
                         Image(systemName: "checkmark.circle.fill")
                             .foregroundStyle(.green)
@@ -3605,7 +3608,7 @@ struct PerfServerSurface: View {
                             .foregroundStyle(.secondary)
                         Spacer()
                         Button("Disconnect", role: .destructive) {
-                            Task { await viewModel.disconnectRemoteServer() }
+                            Task { await viewModel.modelsPerf.disconnectRemoteServer() }
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.mini)
@@ -3783,7 +3786,7 @@ struct PerfServerSurface: View {
             // 8. In-Memory Observability Ring (`HeylookObservabilityLog`)
             Section {
                 HStack(spacing: 10) {
-                    Picker("Record Threshold", selection: $viewModel.boundObservabilityLoggerLevel) {
+                    Picker("Record Threshold", selection: $modelsPerf.boundObservabilityLoggerLevel) {
                         Text("Record: DEBUG+").tag("DEBUG")
                         Text("Record: INFO+").tag("INFO")
                         Text("Record: WARN+").tag("WARN")
@@ -3795,8 +3798,8 @@ struct PerfServerSurface: View {
                     Picker(
                         "Filter",
                         selection: Binding(
-                            get: { viewModel.observabilityMinLevelFilter ?? "__all__" },
-                            set: { viewModel.observabilityMinLevelFilter = ($0 == "__all__") ? nil : $0 }
+                            get: { viewModel.modelsPerf.observabilityMinLevelFilter ?? "__all__" },
+                            set: { viewModel.modelsPerf.observabilityMinLevelFilter = ($0 == "__all__") ? nil : $0 }
                         )
                     ) {
                         Text("View: All").tag("__all__")
@@ -3807,36 +3810,36 @@ struct PerfServerSurface: View {
                     .controlSize(.small)
                     .frame(maxWidth: 140)
 
-                    TextField("Search message, category, or request ID…", text: $viewModel.observabilitySearchQuery)
+                    TextField("Search message, category, or request ID…", text: $modelsPerf.observabilitySearchQuery)
                         .textFieldStyle(.roundedBorder)
                         .font(.caption.monospaced())
 
                     Button {
-                        copyToPasteboard(viewModel.exportObservabilityJSONL())
-                        viewModel.statusBanner = "Copied \(viewModel.observabilityEntries.count) observability events as JSONL."
+                        copyToPasteboard(viewModel.modelsPerf.exportObservabilityJSONL())
+                        viewModel.statusBanner = "Copied \(viewModel.modelsPerf.observabilityEntries.count) observability events as JSONL."
                     } label: {
                         Label("Copy JSONL", systemImage: "doc.on.doc")
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .disabled(viewModel.observabilityEntries.isEmpty)
+                    .disabled(viewModel.modelsPerf.observabilityEntries.isEmpty)
 
                     Button("Clear") {
-                        viewModel.clearObservabilityEntries()
+                        viewModel.modelsPerf.clearObservabilityEntries()
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .disabled(viewModel.observabilityEntries.isEmpty)
+                    .disabled(viewModel.modelsPerf.observabilityEntries.isEmpty)
                 }
 
-                if viewModel.observabilityEntries.isEmpty {
+                if viewModel.modelsPerf.observabilityEntries.isEmpty {
                     Text("No structured observability events match the active filter.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 4) {
-                            ForEach(Array(viewModel.observabilityEntries.prefix(80))) { entry in
+                            ForEach(Array(viewModel.modelsPerf.observabilityEntries.prefix(80))) { entry in
                                 ObservabilityLogRowView(entry: entry)
                             }
                         }
@@ -3852,7 +3855,7 @@ struct PerfServerSurface: View {
             Section("SQLite Data Maintenance") {
                 LabeledContent("Persisted Store Records") {
                     HStack(spacing: 12) {
-                        Text("\(viewModel.conversations.count) conversations • \(viewModel.notebooks.count) notebooks • \(viewModel.presets.count) presets")
+                        Text("\(viewModel.chat.conversations.count) conversations • \(viewModel.notebookPresets.notebooks.count) notebooks • \(viewModel.notebookPresets.presets.count) presets")
                             .font(.caption.monospaced())
                             .foregroundStyle(.secondary)
                         Button("Clear All Conversations & Notebooks…", role: .destructive) {
@@ -3867,7 +3870,7 @@ struct PerfServerSurface: View {
         .formStyle(.grouped)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear {
-            viewModel.refreshPerfAndObservability()
+            viewModel.modelsPerf.refreshPerfAndObservability()
             Task {
                 await modelsPerf.refreshMetrics(forceRefresh: false)
                 await modelsPerf.loadOperationalConfigAndDiskLogs()
@@ -3881,20 +3884,20 @@ struct PerfServerSurface: View {
 
     private var serverListenerTruthLine: String {
         let hostDisplay = modelsPerf.serverBindHost.isEmpty ? "0.0.0.0" : modelsPerf.serverBindHost
-        if viewModel.isServerRunning {
+        if viewModel.modelsPerf.isServerRunning {
             if modelsPerf.isServerLANReachable {
                 let bonjourMsg = modelsPerf.isBonjourAdvertisementActive
                     ? "Bonjour _heylook._tcp active"
                     : "Bonjour disabled"
-                return "Listening on http://\(hostDisplay):\(viewModel.serverPort) — LAN reachable (\(bonjourMsg))"
+                return "Listening on http://\(hostDisplay):\(viewModel.modelsPerf.serverPort) — LAN reachable (\(bonjourMsg))"
             } else {
-                return "Listening on http://\(hostDisplay):\(viewModel.serverPort) — localhost-only; Bonjour LAN broadcast inactive"
+                return "Listening on http://\(hostDisplay):\(viewModel.modelsPerf.serverPort) — localhost-only; Bonjour LAN broadcast inactive"
             }
         } else {
             let mode = modelsPerf.isServerLANReachable
                 ? "LAN reachable + Bonjour _heylook._tcp when started"
                 : "localhost-only (Bonjour LAN broadcast inactive)"
-            return "Stopped (configured \(hostDisplay):\(viewModel.serverPort) — \(mode))"
+            return "Stopped (configured \(hostDisplay):\(viewModel.modelsPerf.serverPort) — \(mode))"
         }
     }
 

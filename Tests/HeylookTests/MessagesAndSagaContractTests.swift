@@ -849,57 +849,6 @@ struct MessagesAndSagaContractTests {
         }
     }
 
-    @Test("PrefixCacheTracker classifies cold, reused, system_changed, history_diverged, and token-ID branch truncation")
-    func testPrefixCacheTrackerLifecycleAndTokenIDs() {
-        var tracker = PrefixCacheTracker()
-        let wordCount: @Sendable (String) -> Int = { max(1, $0.split(separator: " ").count) }
-
-        let turn1 = [MessagesRequest.MessageTurn(role: "user", content: "hello world")]
-        let cold = tracker.evaluate(system: "be helpful", messages: turn1, tokenCounter: wordCount)
-        #expect(cold.outcome == .miss)
-        #expect(cold.cause == "cold")
-        #expect(cold.cachedTokens == 0)
-        #expect(tracker.isWarm == true)
-
-        let turn2 = [
-            MessagesRequest.MessageTurn(role: "user", content: "hello world"),
-            MessagesRequest.MessageTurn(role: "assistant", content: "hi there friend"),
-            MessagesRequest.MessageTurn(role: "user", content: "follow up question"),
-        ]
-        let reused = tracker.evaluate(system: "be helpful", messages: turn2, tokenCounter: wordCount)
-        #expect(reused.outcome == .reused)
-        #expect(reused.cause == nil)
-        #expect(reused.cachedTokens > 0)
-
-        let sysChanged = tracker.evaluate(system: "new system prompt", messages: turn2, tokenCounter: wordCount)
-        #expect(sysChanged.outcome == .miss)
-        #expect(sysChanged.cause == "system_changed")
-
-        let diverged = tracker.evaluate(
-            system: "new system prompt",
-            messages: [
-                MessagesRequest.MessageTurn(role: "user", content: "edited root turn"),
-                MessagesRequest.MessageTurn(role: "assistant", content: "different reply"),
-                MessagesRequest.MessageTurn(role: "user", content: "branch"),
-            ],
-            tokenCounter: wordCount
-        )
-        #expect(diverged.outcome == .miss)
-        #expect(diverged.cause == "history_diverged")
-
-        let tokCold = tracker.evaluateTokenIDs([10, 20, 30, 40])
-        #expect(tokCold.commonPrefixCount == 0)
-        tracker.appendGeneratedTokenIDs([50, 60])
-        let tokBranch = tracker.evaluateTokenIDs([10, 20, 30, 99, 100])
-        #expect(tokBranch.commonPrefixCount == 3)
-        #expect(tokBranch.truncatedTrailingCount == 3)
-        #expect(tracker.branchTruncationsCount == 1)
-
-        tracker.reset()
-        #expect(tracker.isWarm == false)
-        #expect(tracker.cachedTurnCount == 0)
-    }
-
     @Test("RemoteMediaFetcher blocks non-public SSRF targets and accepts global IP literals")
     func testRemoteMediaFetcherSSRFValidation() throws {
         let blockedURLs = [

@@ -492,25 +492,6 @@ struct EngineContractTests {
         #expect(bonjour.baseURLString == "http://Studio-Mac.local:8000")
     }
 
-    @Test("CohereCoreMLSpeechModel splits long utterances at the lowest-energy valley inside 20s windows")
-    func testCohereLowestEnergySplitFinder() {
-        #expect(CohereCoreMLSpeechModel.chunkSamples == 20 * 16_000)
-        // Build 4 seconds of loud tone with a 200ms quiet gap at [2.0s, 2.2s]
-        var pcm = [Float](repeating: 0.4, count: 4 * 16_000)
-        let quietStart = 2 * 16_000
-        let quietEnd = quietStart + 3_200
-        for i in quietStart..<quietEnd {
-            pcm[i] = 0.0001
-        }
-        let split = CohereCoreMLSpeechModel.findLowestEnergySplit(
-            in: pcm,
-            searchStart: 16_000,
-            searchEnd: 4 * 16_000,
-            windowSamples: 1_600
-        )
-        #expect(split >= quietStart && split <= quietEnd)
-    }
-
     @Test("ProviderConfigSchema enforces file_only on GGUF host/port and enum-only HTTP values on MLX chat_template_source")
     func testFileOnlyAndChatTemplateSourceHTTPBounds() {
         let ggufHostPatch = ProviderConfigSchema.validatePatch(provider: .gguf, patch: ["host": .string("0.0.0.0")])
@@ -622,56 +603,5 @@ struct EngineContractTests {
         #expect(s1 == 0)
         #expect(s2 == 0)
         #expect(s3 > 16_000)
-    }
-
-    @Test("CohereCoreMLSpeechModel rejects bundle path traversal, symlinked metadata, and out-of-range decoder/vocab config")
-    func testCohereSpeechRejectsBundlePathTraversalAndHugeVocabID() throws {
-        let fm = FileManager.default
-        let root = fm.temporaryDirectory.appendingPathComponent("heylook-cohere-sec-\(UUID().uuidString)", isDirectory: true)
-        try fm.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? fm.removeItem(at: root) }
-
-        // 1. Path traversal in metadata.json assets
-        let travDir = root.appendingPathComponent("trav", isDirectory: true)
-        try fm.createDirectory(at: travDir, withIntermediateDirectories: true)
-        let travMeta = """
-        {"assets": {"encoder": "cohere_encoder.mlmodelc", "decoder_step": "cohere_decoder.mlmodelc", "vocab": "../../etc/passwd"}}
-        """
-        try travMeta.write(to: travDir.appendingPathComponent("metadata.json"), atomically: true, encoding: .utf8)
-        #expect(throws: CohereCoreMLSpeechModel.LoadError.self) {
-            _ = try CohereCoreMLSpeechModel(bundleURL: travDir)
-        }
-
-        // 2. Symlinked metadata.json pointing outside bundleURL
-        let outsideMeta = root.appendingPathComponent("outside.json")
-        try "{}".write(to: outsideMeta, atomically: true, encoding: .utf8)
-        let symDir = root.appendingPathComponent("sym", isDirectory: true)
-        try fm.createDirectory(at: symDir, withIntermediateDirectories: true)
-        try fm.createSymbolicLink(at: symDir.appendingPathComponent("metadata.json"), withDestinationURL: outsideMeta)
-        #expect(throws: CohereCoreMLSpeechModel.LoadError.self) {
-            _ = try CohereCoreMLSpeechModel(bundleURL: symDir)
-        }
-
-        // 3. Out-of-range decoder cache dimensions in metadata.json (OOM defense)
-        let hugeDimDir = root.appendingPathComponent("hugedim", isDirectory: true)
-        try fm.createDirectory(at: hugeDimDir, withIntermediateDirectories: true)
-        try """
-        {"config": {"decoder": {"num_layers": 999999, "num_kv_heads": 4, "head_dim": 128}}}
-        """.write(to: hugeDimDir.appendingPathComponent("metadata.json"), atomically: true, encoding: .utf8)
-        #expect(throws: CohereCoreMLSpeechModel.LoadError.self) {
-            _ = try CohereCoreMLSpeechModel(bundleURL: hugeDimDir)
-        }
-
-        // 4. Out-of-range vocab.json token ID (OOM defense)
-        let oomDir = root.appendingPathComponent("oom", isDirectory: true)
-        try fm.createDirectory(at: oomDir, withIntermediateDirectories: true)
-        try fm.createDirectory(at: oomDir.appendingPathComponent("cohere_encoder.mlmodelc"), withIntermediateDirectories: true)
-        try fm.createDirectory(at: oomDir.appendingPathComponent("cohere_decoder_cache_external_v3.mlmodelc"), withIntermediateDirectories: true)
-        try """
-        {"2000000000": "boom"}
-        """.write(to: oomDir.appendingPathComponent("vocab.json"), atomically: true, encoding: .utf8)
-        #expect(throws: CohereCoreMLSpeechModel.LoadError.self) {
-            _ = try CohereCoreMLSpeechModel(bundleURL: oomDir)
-        }
     }
 }

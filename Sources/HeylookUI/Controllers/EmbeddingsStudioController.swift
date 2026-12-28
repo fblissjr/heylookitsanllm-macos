@@ -677,86 +677,6 @@ public final class EmbeddingsStudioController {
         }
     }
 
-    /// Seeds sample artifacts ONLY when a real embedding engine is active (never fabricates hash vectors!).
-    public func seedSampleCorpusIfNeeded() async {
-        setupEmbeddingCoordinator()
-        await syncEmbeddingEngineToRouter()
-        guard ((try? vectorStore.stats().artifactCount) ?? 0) == 0 else {
-            refreshEmbeddingCounts()
-            return
-        }
-
-        let samples: [(String, ArtifactKind, String, String)] = [
-            (
-                "doc-vision",
-                .text,
-                "VISION.md — Native Apple Silicon Workbench",
-                "Heylook is a single-user multimodal AI workbench for macOS 27.2 and iOS 27.2 unifying MLX Metal GPU generation with ANE CoreML co-residency."
-            ),
-            (
-                "doc-scheduler",
-                .code,
-                "ComputeScheduler.swift — Dual-Lane GPU & ANE Co-Residency",
-                "The ComputeScheduler separates heavy autoregressive GPU models from ANE-resident embedding and vision towers so background media indexing never evicts a 70B LLM."
-            ),
-            (
-                "doc-towers",
-                .code,
-                "ModelComputeOptions.swift — Per-Tower Compute Unit Selection",
-                "Assign Vision Tower and Audio Conformer to CPU + Apple Neural Engine while keeping Text Projection on GPU or ANE with Matryoshka 768d to 128d truncation."
-            ),
-            (
-                "doc-sse",
-                .code,
-                "MessagesWire.swift — Disconnect-Resilient SSE Generation",
-                "Mobile iOS clients can lock their screen mid-generation while the Mac Studio finishes writing the assistant turn to SQLite WAL and emits heylook_saved."
-            )
-        ]
-
-        do {
-            let batchInputs = samples.map { _, _, title, snippet in
-                EmbeddingInput(parts: [.text(snippet)], task: .document, title: title)
-            }
-            let batchOutputs = try await activeEmbeddingEngine.embedBatch(
-                batchInputs,
-                dimensions: Matryoshka.gemma2NativeDimensions
-            )
-            guard batchOutputs.count == samples.count else {
-                throw ProviderExecutionError.runtimeUnavailable(
-                    modelID: activeEmbeddingEngine.modelID,
-                    detail: "Embedding batch returned \(batchOutputs.count)/\(samples.count) vectors."
-                )
-            }
-
-            for (idx, (id, kind, title, snippet)) in samples.enumerated() {
-                let artifact = Artifact(
-                    id: id,
-                    collectionID: "default",
-                    kind: kind,
-                    url: URL(fileURLWithPath: "/workspace/\(id).swift"),
-                    title: title,
-                    fingerprint: ContentFingerprint(byteCount: Int64(snippet.utf8.count), modifiedUnixMs: 1_700_000_000_000),
-                    modelID: activeEmbeddingEngine.modelID
-                )
-                let chunk = EmbeddedChunk(
-                    id: "\(id)#whole",
-                    artifactID: id,
-                    span: .whole,
-                    vector: batchOutputs[idx].vector,
-                    previewText: snippet
-                )
-                try vectorStore.upsert(artifact: artifact, chunks: [chunk], modelID: activeEmbeddingEngine.modelID)
-            }
-            refreshEmbeddingCounts()
-            embeddingQuery = "Apple Neural Engine co-residency"
-            await runEmbeddingSearch()
-            await runEmbeddingLabEvaluation()
-        } catch {
-            embeddingStatusMessage = "Sample corpus error: \(error.localizedDescription)"
-            onStatusMessage("Sample corpus error: \(error.localizedDescription)")
-        }
-    }
-
     public func scheduleEmbeddingSearchDebounced() {
         embeddingSearchTask?.cancel()
         embeddingSearchTask = Task { [weak self] in
@@ -2145,86 +2065,27 @@ public final class EmbeddingsStudioController {
             guard let baseURL = URL(string: embeddingServerURLString) else {
                 throw URLError(.badURL)
             }
-            let encodedInputs: [[String: Any]] = try inputs.map { input in
-                var blocks: [[String: Any]] = []
-                for part in input.parts {
-                    switch part {
-                    case .text(let s):
-                        blocks.append(["type": "text", "text": s])
-                    case .media(let kind, let mimeType, let rawData, let url, _):
-                        let payloadData: Data
-                        if let rawData {
-                            payloadData = rawData
-                        } else if let url {
-                            let scoped = url.startAccessingSecurityScopedResource()
-                            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                            payloadData = try Data(contentsOf: url)
-                        } else {
-                            continue
-                        }
-                        let blockType: String = switch kind {
-                        case .image: "image"
-                        case .audio: "audio"
-                        case .video: "video"
-                        default: "image"
-                        }
-                        var blockObj: [String: Any] = [
-                            "type": blockType,
-                            "source": [
-                                "type": "base64",
-                                "media_type": mimeType,
-                                "data": payloadData.base64EncodedString()
-                            ]
-                        ]
-                        if kind == .video, let vw = input.videoWindows {
-                            var winObj: [String: Any] = ["sampling": vw.sampling.rawValue]
-                            if let sec = vw.seconds {
-                                winObj["seconds"] = sec
-                            }
-                            blockObj["windows"] = winObj
-                        }
-                        blocks.append(blockObj)
-                    }
-                }
-                var itemObj: [String: Any] = ["content": blocks]
-                if input.usesExplicitPromptName {
-                    itemObj["prompt_name"] = input.promptName as Any
-                }
-                return itemObj
-            }
-
-            let bodyDict: [String: Any] = [
-                "model": modelID,
-                "input": encodedInputs,
-                "dimensions": dimensions
-            ]
-            let bodyData = try JSONSerialization.data(withJSONObject: bodyDict)
-            var urlReq = URLRequest(url: baseURL.appendingPathComponent("v1").appendingPathComponent("embeddings"))
-            urlReq.httpMethod = "POST"
-            urlReq.httpBody = bodyData
-            urlReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            urlReq.setValue(requestID, forHTTPHeaderField: "X-Request-ID")
-
-            let (data, resp) = try await URLSession.shared.data(for: urlReq)
-            if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                let msg = String(data: data, encoding: .utf8) ?? HTTPURLResponse.localizedString(forStatusCode: http.statusCode)
-                throw ProviderExecutionError.runtimeUnavailable(modelID: modelID, detail: "HTTP \(http.statusCode): \(msg)")
-            }
-            let decoded = try JSONDecoder().decode(EmbeddingWireResponse.self, from: data)
-            let rows = decoded.data.sorted { $0.index < $1.index }
-            return rows.map { row in
-                let wins = (row.windows ?? []).map {
-                    VideoWindowEmbeddingResult(start: $0.start, end: $0.end, frameTimes: $0.frameTimes, vector: $0.embedding)
-                }
-                return EmbeddedOutput(
-                    vector: row.embedding,
-                    windows: wins,
-                    inputTokens: decoded.inputTokens,
-                    promptName: row.promptName
-                )
-            }
+            let wireItems = try Self.makeEmbeddingWireItems(from: inputs)
+            let remote = RemoteWorkbenchBackend(baseURL: baseURL)
+            let wireReq = EmbeddingWireRequest(
+                model: modelID,
+                items: wireItems,
+                dimensions: dimensions
+            )
+            let decoded = try await remote.embed(request: wireReq, requestID: requestID)
+            return Self.mapEmbeddingWireResponse(decoded)
 
         case .nativeMLX:
+            if modelID == activeEmbeddingEngine.modelID {
+                let wireItems = try Self.makeEmbeddingWireItems(from: inputs)
+                let wireReq = EmbeddingWireRequest(
+                    model: modelID,
+                    items: wireItems,
+                    dimensions: dimensions
+                )
+                let decoded = try await router.service.embed(request: wireReq, requestID: requestID)
+                return Self.mapEmbeddingWireResponse(decoded)
+            }
             let engine = try await resolveLocalEngine(for: modelID)
             let execID = router.registry.register(requestID: requestID, modelID: engine.modelID)
             let runnerTask = Task {
@@ -2238,6 +2099,77 @@ public final class EmbeddingsStudioController {
             }
             return try await runnerTask.value
         }
+    }
+
+    private static func makeEmbeddingWireItems(
+        from inputs: [EmbeddingInput]
+    ) throws -> [EmbeddingWireRequest.Item] {
+        try inputs.map { input in
+            var parts: [MessagesRequest.MessageTurn.ContentPart] = []
+            var videoWindows: [Int: VideoWindowOptions] = [:]
+            for part in input.parts {
+                switch part {
+                case .text(let s):
+                    parts.append(.text(s))
+                case .media(let kind, let mimeType, let rawData, let url, _):
+                    let payloadData: Data
+                    if let rawData {
+                        payloadData = rawData
+                    } else if let url {
+                        let scoped = url.startAccessingSecurityScopedResource()
+                        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                        payloadData = try Data(contentsOf: url)
+                    } else {
+                        continue
+                    }
+                    let idx = parts.count
+                    let blockType: String = switch kind {
+                    case .image: "image"
+                    case .audio: "audio"
+                    case .video: "video"
+                    default: "image"
+                    }
+                    parts.append(.media(.init(
+                        kind: blockType,
+                        mediaType: mimeType,
+                        dataBase64: payloadData.base64EncodedString()
+                    )))
+                    if kind == .video, let vw = input.videoWindows {
+                        videoWindows[idx] = vw
+                    }
+                }
+            }
+            return EmbeddingWireRequest.Item(
+                content: parts,
+                promptName: input.usesExplicitPromptName ? input.promptName : nil,
+                hasExplicitPromptName: input.usesExplicitPromptName,
+                videoWindowsByBlockIndex: videoWindows,
+                hasInvalidMediaMIME: nil
+            )
+        }
+    }
+
+    private static func mapEmbeddingWireResponse(
+        _ decoded: EmbeddingWireResponse
+    ) -> [EmbeddedOutput] {
+        decoded.data
+            .sorted { $0.index < $1.index }
+            .map { row in
+                let wins = (row.windows ?? []).map {
+                    VideoWindowEmbeddingResult(
+                        start: $0.start,
+                        end: $0.end,
+                        frameTimes: $0.frameTimes,
+                        vector: $0.embedding
+                    )
+                }
+                return EmbeddedOutput(
+                    vector: row.embedding,
+                    windows: wins,
+                    inputTokens: decoded.inputTokens,
+                    promptName: row.promptName
+                )
+            }
     }
 
     private func resolveLocalEngine(for modelID: String) async throws -> any EmbeddingEngine {

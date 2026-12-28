@@ -53,49 +53,6 @@ public struct HeylookTransformersTokenizerLoader: MLXLMCommon.TokenizerLoader, S
         }
     }
 
-    private struct PieceTokenizerBridge: MLXLMCommon.Tokenizer {
-        let piece: CheckpointPieceTokenizer
-
-        func encode(text: String, addSpecialTokens: Bool) -> [Int] {
-            let body = piece.encode(text)
-            if addSpecialTokens {
-                return [piece.bosTokenID] + body + [piece.eosTokenID]
-            }
-            return body
-        }
-
-        func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String {
-            ""
-        }
-
-        func convertTokenToId(_ token: String) -> Int? {
-            if let id = piece.tokenID(for: token) { return id }
-            if token == "<bos>" { return piece.bosTokenID }
-            if token == "<eos>" { return piece.eosTokenID }
-            if token == "<unk>" { return piece.unkTokenID }
-            return nil
-        }
-
-        func convertIdToToken(_ id: Int) -> String? {
-            if id == piece.bosTokenID { return "<bos>" }
-            if id == piece.eosTokenID { return "<eos>" }
-            if id == piece.unkTokenID { return "<unk>" }
-            return nil
-        }
-
-        var bosToken: String? { "<bos>" }
-        var eosToken: String? { "<eos>" }
-        var unknownToken: String? { "<unk>" }
-
-        func applyChatTemplate(
-            messages: [[String: any Sendable]],
-            tools: [[String: any Sendable]]?,
-            additionalContext: [String: any Sendable]?
-        ) throws -> [Int] {
-            throw MLXLMCommon.TokenizerError.missingChatTemplate
-        }
-    }
-
     public init() {}
 
     public func load(from directory: URL) async throws -> any MLXLMCommon.Tokenizer {
@@ -103,9 +60,6 @@ public struct HeylookTransformersTokenizerLoader: MLXLMCommon.TokenizerLoader, S
             let upstream = try await Tokenizers.AutoTokenizer.from(modelFolder: directory)
             return TokenizerBridge(upstream: upstream)
         } catch {
-            if let piece = CheckpointPieceTokenizer.load(from: directory) {
-                return PieceTokenizerBridge(piece: piece)
-            }
             throw EmbeddingEngineError.runtimeUnavailable(
                 "Tokenizer unavailable at '\(directory.path)': \(error.localizedDescription)"
             )
@@ -409,6 +363,11 @@ public enum NativeMLXEmbeddingGemma2 {
         checkpointURL: URL = defaultCheckpointURL,
         computeOptions: ModelComputeOptions = .allMLXGPU
     ) -> any EmbeddingEngine {
+        #if canImport(MLXEmbedders)
+        if MLXEmbeddersEngine.supportsCheckpoint(at: checkpointURL) {
+            return MLXEmbeddersEngine(checkpointURL: checkpointURL)
+        }
+        #endif
         #if canImport(MLXVLM)
         if FileManager.default.fileExists(atPath: checkpointURL.appendingPathComponent("config.json").path) {
             return MLXSwiftLMEmbeddingGemma2Engine(
@@ -421,477 +380,6 @@ public enum NativeMLXEmbeddingGemma2 {
             checkpointURL: checkpointURL,
             computeOptions: computeOptions
         )
-    }
-}
-
-/// SentencePiece/BPE `tokenizer.json` encoder used by `HybridLocalEmbeddingEngine`
-/// when `Tokenizers` is not compiled in. Implements exact BPE merge-rank encoding
-/// (matching HuggingFace `tokenizers`), Viterbi Unigram DP, and `added_tokens` splitting.
-public struct CheckpointPieceTokenizer: Sendable {
-    private struct BPEMerge: Sendable {
-        let rank: Int32
-        let mergedID: Int32
-    }
-
-    private struct AddedToken: Sendable {
-        let id: Int
-        let scalars: [UnicodeScalar]
-    }
-
-    public let bosTokenID: Int
-    public let eosTokenID: Int
-    public let unkTokenID: Int
-    private let tokenToID: [String: Int]
-    private let tokenScores: [String: Float]
-    private let bpeMerges: [UInt64: BPEMerge]
-    private let scalarToID: [UnicodeScalar: Int]
-    private let byteFallbackIDs: [Int?]
-    private let addedTokens: [AddedToken]
-    private let addedFirstScalars: Set<UnicodeScalar>
-    private let maxPieceChars: Int
-    private let usesSentencePieceSpace: Bool
-
-    public static func load(from checkpointDirectory: URL) -> CheckpointPieceTokenizer? {
-        let fm = FileManager.default
-        let candidateURLs = [
-            checkpointDirectory.appendingPathComponent("tokenizer.json"),
-            checkpointDirectory.appendingPathComponent("tokenizer/tokenizer.json"),
-        ]
-        guard let tokURL = candidateURLs.first(where: { fm.fileExists(atPath: $0.path) }),
-              let data = try? Data(contentsOf: tokURL),
-              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let model = root["model"] as? [String: Any]
-        else {
-            return nil
-        }
-
-        var map: [String: Int] = [:]
-        var scores: [String: Float] = [:]
-        var maxLen = 1
-
-        if let vocabDict = model["vocab"] as? [String: Any] {
-            map.reserveCapacity(vocabDict.count + 32)
-            for (piece, rawID) in vocabDict {
-                if let id = (rawID as? NSNumber)?.intValue {
-                    map[piece] = id
-                    if piece.count > maxLen { maxLen = piece.count }
-                }
-            }
-        } else if let vocabList = model["vocab"] as? [[Any]] {
-            // Unigram SentencePiece format: `[["<pad>", 0.0], ["<eos>", 0.0], ["▁the", -3.12], ...]`
-            map.reserveCapacity(vocabList.count + 32)
-            scores.reserveCapacity(vocabList.count)
-            for (idx, entry) in vocabList.enumerated() where !entry.isEmpty {
-                if let piece = entry[0] as? String {
-                    map[piece] = idx
-                    if entry.count > 1, let sc = (entry[1] as? NSNumber)?.floatValue {
-                        scores[piece] = sc
-                    }
-                    if piece.count > maxLen { maxLen = piece.count }
-                }
-            }
-        }
-
-        var parsedAdded: [AddedToken] = []
-        if let added = root["added_tokens"] as? [[String: Any]] {
-            for item in added {
-                if let content = item["content"] as? String,
-                   !content.isEmpty,
-                   let id = (item["id"] as? NSNumber)?.intValue {
-                    map[content] = id
-                    if content.count > maxLen { maxLen = content.count }
-                    parsedAdded.append(AddedToken(id: id, scalars: Array(content.unicodeScalars)))
-                }
-            }
-        }
-        parsedAdded.sort { $0.scalars.count > $1.scalars.count }
-        let addedFirst = Set(parsedAdded.compactMap { $0.scalars.first })
-
-        guard !map.isEmpty else { return nil }
-
-        var merges: [UInt64: BPEMerge] = [:]
-        if let rawMerges = model["merges"] as? [Any], !rawMerges.isEmpty {
-            merges.reserveCapacity(rawMerges.count)
-            for (rankIdx, entry) in rawMerges.enumerated() {
-                let a: String
-                let b: String
-                if let arr = entry as? [String], arr.count == 2 {
-                    a = arr[0]
-                    b = arr[1]
-                } else if let line = entry as? String, let splitIdx = line.firstIndex(of: " ") {
-                    a = String(line[..<splitIdx])
-                    b = String(line[line.index(after: splitIdx)...])
-                } else {
-                    continue
-                }
-                if let idA = map[a], let idB = map[b], let mergedID = map[a + b],
-                   idA >= 0, idB >= 0, mergedID >= 0 {
-                    let key = (UInt64(UInt32(idA)) << 32) | UInt64(UInt32(idB))
-                    if merges[key] == nil {
-                        merges[key] = BPEMerge(rank: Int32(rankIdx), mergedID: Int32(mergedID))
-                    }
-                }
-            }
-        }
-
-        var scalarMap: [UnicodeScalar: Int] = [:]
-        if !merges.isEmpty {
-            for (piece, id) in map {
-                let scalars = piece.unicodeScalars
-                if scalars.count == 1, let first = scalars.first {
-                    scalarMap[first] = id
-                }
-            }
-        }
-
-        var byteLUT = [Int?](repeating: nil, count: 256)
-        for b in 0..<256 {
-            byteLUT[b] = map[String(format: "<0x%02X>", b)]
-        }
-
-        let bos = map["<bos>"] ?? map["<s>"] ?? 2
-        let eos = map["<eos>"] ?? map["</s>"] ?? 1
-        let unk = map["<unk>"] ?? 3
-        let usesSP = Self.detectSpaceToMetaspace(normalizer: root["normalizer"])
-            ?? map.keys.contains { $0.contains("▁") }
-
-        return CheckpointPieceTokenizer(
-            bosTokenID: bos,
-            eosTokenID: eos,
-            unkTokenID: unk,
-            tokenToID: map,
-            tokenScores: scores,
-            bpeMerges: merges,
-            scalarToID: scalarMap,
-            byteFallbackIDs: byteLUT,
-            addedTokens: parsedAdded,
-            addedFirstScalars: addedFirst,
-            maxPieceChars: min(maxLen, 64),
-            usesSentencePieceSpace: usesSP
-        )
-    }
-
-    private static func detectSpaceToMetaspace(normalizer: Any?) -> Bool? {
-        guard let norm = normalizer as? [String: Any],
-              let type = norm["type"] as? String
-        else {
-            return nil
-        }
-        if type == "Replace",
-           let pattern = norm["pattern"] as? [String: Any],
-           pattern["String"] as? String == " ",
-           norm["content"] as? String == "▁" {
-            return true
-        }
-        if type == "Sequence", let children = norm["normalizers"] as? [Any] {
-            for child in children {
-                if detectSpaceToMetaspace(normalizer: child) == true {
-                    return true
-                }
-            }
-        }
-        return nil
-    }
-
-    public func tokenID(for token: String) -> Int? {
-        tokenToID[token]
-    }
-
-    public func encode(_ text: String) -> [Int] {
-        guard !text.isEmpty else { return [] }
-        guard !addedTokens.isEmpty else {
-            return encodePlainChunk(Array(text.unicodeScalars))
-        }
-
-        let scalars = Array(text.unicodeScalars)
-        let n = scalars.count
-        var out: [Int] = []
-        var pos = 0
-        var bufStart = 0
-
-        while pos < n {
-            let cur = scalars[pos]
-            var matched: AddedToken?
-            if addedFirstScalars.contains(cur) {
-                for tok in addedTokens {
-                    let tLen = tok.scalars.count
-                    guard pos + tLen <= n else { continue }
-                    var eq = true
-                    for k in 0..<tLen {
-                        if scalars[pos + k] != tok.scalars[k] {
-                            eq = false
-                            break
-                        }
-                    }
-                    if eq {
-                        matched = tok
-                        break
-                    }
-                }
-            }
-            if let matched {
-                if pos > bufStart {
-                    out.append(contentsOf: encodePlainChunk(Array(scalars[bufStart..<pos])))
-                }
-                out.append(matched.id)
-                pos += matched.scalars.count
-                bufStart = pos
-            } else {
-                pos += 1
-            }
-        }
-        if bufStart < n {
-            out.append(contentsOf: encodePlainChunk(Array(scalars[bufStart..<n])))
-        }
-        return out
-    }
-
-    private func encodePlainChunk(_ rawScalars: [UnicodeScalar]) -> [Int] {
-        guard !rawScalars.isEmpty else { return [] }
-        if !bpeMerges.isEmpty {
-            return encodeBPEChunk(rawScalars)
-        }
-
-        let rawText = String(String.UnicodeScalarView(rawScalars))
-        let normalized = usesSentencePieceSpace
-            ? rawText.replacingOccurrences(of: " ", with: "▁")
-            : rawText
-        let chars = Array(normalized)
-        let n = chars.count
-
-        if !tokenScores.isEmpty {
-            // Viterbi dynamic programming segmentation over Unigram log-probabilities
-            var bestScore = [Float](repeating: -.greatestFiniteMagnitude, count: n + 1)
-            var bestPrev = [Int](repeating: 0, count: n + 1)
-            var bestID = [Int](repeating: unkTokenID, count: n + 1)
-            bestScore[0] = 0
-
-            for i in 0..<n where bestScore[i] > -.greatestFiniteMagnitude / 2 {
-                let upper = min(n, i + maxPieceChars)
-                var matchedAny = false
-                for j in (i + 1)...upper {
-                    let sub = String(chars[i..<j])
-                    if let tokID = tokenToID[sub] {
-                        matchedAny = true
-                        let pieceScore = tokenScores[sub] ?? -10.0
-                        let cand = bestScore[i] + pieceScore
-                        if cand > bestScore[j] {
-                            bestScore[j] = cand
-                            bestPrev[j] = i
-                            bestID[j] = tokID
-                        }
-                    }
-                }
-                if !matchedAny {
-                    let charStr = String(chars[i])
-                    let utf8Bytes = Array(charStr.utf8)
-                    if utf8Bytes.count == 1, let byteID = byteFallbackIDs[Int(utf8Bytes[0])] {
-                        let cand = bestScore[i] - 20.0
-                        if cand > bestScore[i + 1] {
-                            bestScore[i + 1] = cand
-                            bestPrev[i + 1] = i
-                            bestID[i + 1] = byteID
-                        }
-                    } else {
-                        let cand = bestScore[i] - 25.0
-                        if cand > bestScore[i + 1] {
-                            bestScore[i + 1] = cand
-                            bestPrev[i + 1] = i
-                            bestID[i + 1] = unkTokenID
-                        }
-                    }
-                }
-            }
-
-            var reversedIDs: [Int] = []
-            var cur = n
-            while cur > 0 {
-                reversedIDs.append(bestID[cur])
-                let prev = bestPrev[cur]
-                cur = prev < cur ? prev : cur - 1
-            }
-            return reversedIDs.reversed()
-        }
-
-        // Greedy longest-match fallback for minimal vocab-only test fixtures without merges/scores
-        var ids: [Int] = []
-        var idx = 0
-        while idx < n {
-            var matchedLen = 0
-            var matchedID: Int?
-            let upper = min(n, idx + maxPieceChars)
-            for end in stride(from: upper, through: idx + 1, by: -1) {
-                let sub = String(chars[idx..<end])
-                if let id = tokenToID[sub] {
-                    matchedID = id
-                    matchedLen = end - idx
-                    break
-                }
-            }
-            if let matchedID {
-                ids.append(matchedID)
-                idx += matchedLen
-            } else {
-                let utf8Bytes = Array(String(chars[idx]).utf8)
-                var appendedByte = false
-                for b in utf8Bytes {
-                    if let byteID = byteFallbackIDs[Int(b)] {
-                        ids.append(byteID)
-                        appendedByte = true
-                    }
-                }
-                if !appendedByte {
-                    ids.append(unkTokenID)
-                }
-                idx += 1
-            }
-        }
-        return ids
-    }
-
-    private func encodeBPEChunk(_ rawScalars: [UnicodeScalar]) -> [Int] {
-        let spaceScalar = UnicodeScalar(0x20)!
-        let metaspaceScalar = UnicodeScalar(0x2581)!
-
-        var ids: [Int] = []
-        ids.reserveCapacity(rawScalars.count)
-        for rawScalar in rawScalars {
-            let scalar = (usesSentencePieceSpace && rawScalar == spaceScalar) ? metaspaceScalar : rawScalar
-            if let id = scalarToID[scalar] {
-                ids.append(id)
-            } else {
-                var appended = false
-                for b in String(scalar).utf8 {
-                    if let byteID = byteFallbackIDs[Int(b)] {
-                        ids.append(byteID)
-                        appended = true
-                    }
-                }
-                if !appended {
-                    ids.append(unkTokenID)
-                }
-            }
-        }
-
-        let n = ids.count
-        guard n > 1 else { return ids }
-
-        var prev = Array(-1 ..< (n - 1))
-        var next = Array(1 ..< n) + [-1]
-        var alive = [Bool](repeating: true, count: n)
-
-        struct HeapEntry {
-            let rank: Int32
-            let leftIndex: Int
-            let leftID: Int
-            let rightID: Int
-            let mergedID: Int
-
-            @inline(__always)
-            static func precedes(_ a: HeapEntry, _ b: HeapEntry) -> Bool {
-                if a.rank != b.rank { return a.rank < b.rank }
-                return a.leftIndex < b.leftIndex
-            }
-        }
-
-        var heap: [HeapEntry] = []
-        heap.reserveCapacity(n)
-
-        func heapPush(_ entry: HeapEntry) {
-            heap.append(entry)
-            var idx = heap.count - 1
-            while idx > 0 {
-                let parent = (idx - 1) >> 1
-                if HeapEntry.precedes(heap[idx], heap[parent]) {
-                    heap.swapAt(idx, parent)
-                    idx = parent
-                } else {
-                    break
-                }
-            }
-        }
-
-        func heapPop() -> HeapEntry {
-            let top = heap[0]
-            let last = heap.removeLast()
-            if !heap.isEmpty {
-                heap[0] = last
-                var idx = 0
-                let count = heap.count
-                while true {
-                    let left = (idx << 1) + 1
-                    let right = left + 1
-                    var smallest = idx
-                    if left < count && HeapEntry.precedes(heap[left], heap[smallest]) {
-                        smallest = left
-                    }
-                    if right < count && HeapEntry.precedes(heap[right], heap[smallest]) {
-                        smallest = right
-                    }
-                    if smallest != idx {
-                        heap.swapAt(idx, smallest)
-                        idx = smallest
-                    } else {
-                        break
-                    }
-                }
-            }
-            return top
-        }
-
-        @inline(__always)
-        func enqueuePair(_ leftIdx: Int, _ rightIdx: Int) {
-            let idA = ids[leftIdx]
-            let idB = ids[rightIdx]
-            guard idA >= 0, idB >= 0 else { return }
-            let key = (UInt64(UInt32(idA)) << 32) | UInt64(UInt32(idB))
-            if let merge = bpeMerges[key] {
-                heapPush(HeapEntry(
-                    rank: merge.rank,
-                    leftIndex: leftIdx,
-                    leftID: idA,
-                    rightID: idB,
-                    mergedID: Int(merge.mergedID)
-                ))
-            }
-        }
-
-        for i in 0 ..< (n - 1) {
-            enqueuePair(i, i + 1)
-        }
-
-        while !heap.isEmpty {
-            let entry = heapPop()
-            let i = entry.leftIndex
-            guard alive[i] else { continue }
-            let j = next[i]
-            guard j != -1, alive[j], ids[i] == entry.leftID, ids[j] == entry.rightID else { continue }
-            ids[i] = entry.mergedID
-            alive[j] = false
-            let nj = next[j]
-            next[i] = nj
-            if nj != -1 {
-                prev[nj] = i
-            }
-            let pi = prev[i]
-            if pi != -1 {
-                enqueuePair(pi, i)
-            }
-            if nj != -1 {
-                enqueuePair(i, nj)
-            }
-        }
-
-        var result: [Int] = []
-        result.reserveCapacity(n)
-        var cur = 0
-        while cur != -1 {
-            if alive[cur] {
-                result.append(ids[cur])
-            }
-            cur = next[cur]
-        }
-        return result
     }
 }
 
@@ -914,7 +402,35 @@ public actor HybridLocalEmbeddingEngine: EmbeddingEngine {
     public nonisolated let aneTextSequenceBuckets: [Int]
     public nonisolated let aneVisionTokenBuckets: [Int]
     private let aneRuntime: ANECoreMLRuntime
-    private let pieceTokenizer: CheckpointPieceTokenizer?
+    #if canImport(Tokenizers)
+    private var cachedTokenizer: (any Tokenizers.Tokenizer)?
+    private var didAttemptTokenizerLoad = false
+    #endif
+
+    private struct ResolvedTokenizer {
+        let bosTokenID: Int
+        let eosTokenID: Int
+        let encode: @Sendable (String) -> [Int]
+    }
+
+    private func resolvedTokenizer() async -> ResolvedTokenizer? {
+        #if canImport(Tokenizers)
+        if !didAttemptTokenizerLoad {
+            didAttemptTokenizerLoad = true
+            cachedTokenizer = try? await Tokenizers.AutoTokenizer.from(modelFolder: checkpointURL)
+        }
+        guard let tok = cachedTokenizer else { return nil }
+        let bos = tok.bosTokenId ?? 2
+        let eos = tok.eosTokenId ?? 1
+        return ResolvedTokenizer(
+            bosTokenID: bos,
+            eosTokenID: eos,
+            encode: { tok.encode(text: $0, addSpecialTokens: false) }
+        )
+        #else
+        return nil
+        #endif
+    }
 
     public nonisolated var availablePromptNames: [String] { descriptor.availablePromptNames }
     public nonisolated var defaultPromptName: String? { descriptor.defaultPromptName }
@@ -961,7 +477,6 @@ public actor HybridLocalEmbeddingEngine: EmbeddingEngine {
         self.aneVisionTokenBuckets = ANETowerInspector.visionTokenBuckets(in: checkpointURL)
         self.modelID = checkpointURL.lastPathComponent
         self.aneRuntime = ANECoreMLRuntime(checkpointDirectory: checkpointURL)
-        self.pieceTokenizer = CheckpointPieceTokenizer.load(from: checkpointURL)
         self.descriptor = (try? NativeMLXEmbeddingGemma2.CheckpointDescriptor.load(from: checkpointURL))
             ?? Self.defaultDescriptor
     }
@@ -1241,7 +756,7 @@ public actor HybridLocalEmbeddingEngine: EmbeddingEngine {
         targetDim: Int,
         itemIndex: Int
     ) async throws -> (vector: [Float], tokenCount: Int)? {
-        guard let pieceTokenizer else { return nil }
+        guard let pieceTokenizer = await resolvedTokenizer() else { return nil }
         let audioUnit: TowerComputeUnit = computeOptions.audioEncoder == .mlxGPU
             ? .cpuAndNeuralEngine
             : computeOptions.audioEncoder
@@ -1387,7 +902,7 @@ public actor HybridLocalEmbeddingEngine: EmbeddingEngine {
         targetDim: Int,
         itemIndex: Int = 0
     ) async throws -> (vector: [Float], tokenCount: Int)? {
-        guard let pieceTokenizer else { return nil }
+        guard let pieceTokenizer = await resolvedTokenizer() else { return nil }
         let visionUnit: TowerComputeUnit = computeOptions.visionEncoder == .mlxGPU
             ? .cpuAndNeuralEngine
             : computeOptions.visionEncoder
@@ -1467,9 +982,9 @@ public actor HybridLocalEmbeddingEngine: EmbeddingEngine {
         targetDim: Int
     ) async throws -> (vector: [Float], tokenCount: Int)? {
         guard hasCompiledANETowers else { return nil }
-        guard let pieceTokenizer else {
+        guard let pieceTokenizer = await resolvedTokenizer() else {
             throw EmbeddingEngineError.runtimeUnavailable(
-                "Missing tokenizer.json in checkpoint directory '\(checkpointURL.path)' required for ANE text backbone."
+                "Missing tokenizer.json (or Tokenizers unavailable) for ANE text backbone at '\(checkpointURL.path)'."
             )
         }
 

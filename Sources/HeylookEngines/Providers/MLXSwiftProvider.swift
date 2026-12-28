@@ -58,7 +58,6 @@ public actor MLXSwiftProvider: InferenceProvider {
     private let tokenCounter: (@Sendable (String) -> Int)?
     private var templateInfo: ModelTemplateInfo
     private var descriptionState: EngineDescription
-    private var prefixCache = PrefixCacheTracker()
     private var kvSession = KVCacheSessionState()
     private var unloadCount: Int = 0
     private var lastContextUsed: Int?
@@ -169,7 +168,11 @@ public actor MLXSwiftProvider: InferenceProvider {
     }
 
     public func isPrefixCacheWarm() -> Bool {
-        prefixCache.isWarm
+        #if canImport(MLX) && canImport(MLXLMCommon) && canImport(MLXLLM) && canImport(Tokenizers)
+        return !runtimeBox.apcCache.isEmpty
+        #else
+        return false
+        #endif
     }
 
     public func kvSessionState() -> KVCacheSessionState {
@@ -195,7 +198,7 @@ public actor MLXSwiftProvider: InferenceProvider {
             loadedTemplateText: nil,
             runtimeCaps: nil,
             speculativeInForce: descriptionState.isLoaded ? hasLiveSpec : nil,
-            isPrefixCacheWarm: prefixCache.isWarm,
+            isPrefixCacheWarm: isPrefixCacheWarm(),
             contextUsed: lastContextUsed
         )
     }
@@ -236,7 +239,6 @@ public actor MLXSwiftProvider: InferenceProvider {
     }
 
     public func clearCache() async -> Bool {
-        prefixCache.reset()
         kvSession.activeTurnCount = 0
         kvSession.cachedTokenCount = 0
         kvSession.sliceTruncations = 0
@@ -474,14 +476,13 @@ public actor MLXSwiftProvider: InferenceProvider {
         }
 
         let placement = descriptionState.computePlacement.value
-        let cacheReport = prefixCache.evaluate(
-            system: request.system,
-            messages: request.messages,
-            tokenCounter: effectiveTokenCounter
+        let cacheReport = CacheReport(
+            promptTokens: 0,
+            cachedTokens: 0,
+            processedTokens: 0,
+            outcome: .miss,
+            cause: "cold"
         )
-        kvSession.activeTurnCount = prefixCache.cachedTurnCount
-        kvSession.cachedTokenCount = cacheReport.cachedTokens
-        kvSession.sliceTruncations = prefixCache.branchTruncationsCount
 
         let rawEnableThinking = ModelSpecializationRegistry.resolveThinkingEnabled(
             requestThinking: effectiveSampling.thinking ?? request.thinking,
@@ -592,8 +593,6 @@ public actor MLXSwiftProvider: InferenceProvider {
     }
 
     private func recordAssistantTurn(_ reply: String, usedTokens: Int? = nil) {
-        prefixCache.recordAssistantReply(reply, tokenCounter: effectiveTokenCounter)
-        kvSession.activeTurnCount = prefixCache.cachedTurnCount
         if let usedTokens {
             lastContextUsed = usedTokens
         }

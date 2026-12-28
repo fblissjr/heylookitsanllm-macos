@@ -222,44 +222,12 @@ struct EmbeddingsAndSpecializationTests {
         #expect(embResultResp.status == 409)
     }
 
-    @Test("CheckpointPieceTokenizer Viterbi Unigram, Matryoshka VectorStore model_id invalidation, and IndexCoordinator corpus lifecycle")
+    @Test("Matryoshka VectorStore model_id invalidation and IndexCoordinator corpus lifecycle")
     func testTokenizerMatryoshkaVectorStoreAndIndexCoordinator() async throws {
         let sandbox = try TestTempSandbox(prefix: "heylook_vec")
         defer { sandbox.cleanup() }
 
-        // 1. Viterbi Unigram CheckpointPieceTokenizer
-        let tokenizerJSON = """
-        {
-          "model": {
-            "type": "Unigram",
-            "vocab": [
-              ["<pad>", 0.0],
-              ["<eos>", 0.0],
-              ["<bos>", 0.0],
-              ["<unk>", 0.0],
-              ["▁apple", -2.1],
-              ["▁neural", -2.3],
-              ["▁engine", -2.2],
-              ["▁", -4.0],
-              ["a", -6.0],
-              ["p", -6.0],
-              ["l", -6.0],
-              ["e", -6.0]
-            ]
-          }
-        }
-        """
-        try tokenizerJSON.write(
-            to: sandbox.modelsDir.appendingPathComponent("tokenizer.json"),
-            atomically: true,
-            encoding: .utf8
-        )
-        let pieceTok = try #require(CheckpointPieceTokenizer.load(from: sandbox.modelsDir))
-        #expect(pieceTok.bosTokenID == 2)
-        #expect(pieceTok.eosTokenID == 1)
-        #expect(pieceTok.encode(" apple neural engine") == [4, 5, 6])
-
-        // 2. Matryoshka L2 projections (`768/512/256/128`) & VectorStore `model_id` invalidation
+        // Matryoshka L2 projections (`768/512/256/128`) & VectorStore `model_id` invalidation
         let store = try VectorStore(databaseURL: sandbox.vectorDBURL)
         let engineA = TestDeterministicEmbeddingEngine(modelID: "emb-model-a")
         let vec = engineA.embed(text: "Apple Neural Engine Matryoshka slices")
@@ -554,49 +522,6 @@ struct EmbeddingsAndSpecializationTests {
         #expect(mel?.features.count == 99 * 128)
     }
 
-    @Test("CoreAIBundleManifest and EngineDescription recognize CoreML ANE cohere_asr_v2 speech bundles and normalize language codes")
-    func testCohereCoreMLANESpeechRecognitionMetadata() throws {
-        let sandbox = try TestTempSandbox(prefix: "heylook_cohere_ane")
-        defer { sandbox.cleanup() }
-        let bundleDir = sandbox.modelsDir.appendingPathComponent("cohere-transcribe-2.0-nano_q8_ane", isDirectory: true)
-        try FileManager.default.createDirectory(at: bundleDir, withIntermediateDirectories: true)
-        let meta = """
-        {
-          "metadata_version": "0.2",
-          "kind": "speech_recognizer",
-          "name": "cohere-transcribe-2.0-nano_q8_ane",
-          "assets": {
-            "encoder": "cohere_encoder.mlmodelc",
-            "decoder_step": "cohere_decoder_cache_external_v3.mlmodelc",
-            "vocab": "vocab.json"
-          },
-          "config": {
-            "architecture": "cohere_asr_v2",
-            "vocab_size": 16384
-          }
-        }
-        """
-        try meta.write(to: bundleDir.appendingPathComponent("metadata.json"), atomically: true, encoding: .utf8)
-
-        let manifest = try CoreAIBundleManifest.inspect(at: bundleDir)
-        #expect(manifest.isSpeechRecognizer == true)
-        #expect(manifest.isCoreMLCohereSpeech == true)
-        #expect(manifest.speechArchitecture == "cohere_asr_v2")
-
-        let desc = EngineDescription(
-            modelID: "cohere-transcribe-2.0-nano_q8_ane",
-            provider: .coreai,
-            modelPath: bundleDir.path,
-            architecture: ProvenanceField(value: "cohere_asr_v2", provenance: .observed, effect: .reload),
-            computePlacement: ProvenanceField(value: .ane, provenance: .observed, effect: .reload, computePlacement: .ane)
-        )
-        #expect(desc.isSpeechRecognizer == true)
-        #expect(CohereCoreMLSpeechModel.normalizeLanguageCode("en-US") == "en")
-        #expect(CohereCoreMLSpeechModel.normalizeLanguageCode("AUTO") == "auto")
-        #expect(CohereCoreMLSpeechModel.normalizeLanguageCode("ja_JP") == "ja")
-        #expect(SpeechTranscriptionService.silenceRMSThreshold > 0 && SpeechTranscriptionService.silenceRMSThreshold < 1e-3)
-    }
-
     @Test("CoreAIProvider.preload validates CoreML ANE embedding bundles and HybridLocalEmbeddingEngine enforces 1024-token 400 limit")
     func testCoreAIANEEmbeddingPreloadAndTokenLimit() async throws {
         let sandbox = try TestTempSandbox(prefix: "heylook_ane_emb")
@@ -616,15 +541,36 @@ struct EmbeddingsAndSpecializationTests {
         try cfg.write(to: bundleDir.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
         let tok = """
         {
+          "version": "1.0",
           "model": {
+            "type": "BPE",
+            "unk_token": "<unk>",
             "vocab": {
               "<pad>": 0, "<eos>": 1, "<bos>": 2, "<unk>": 3,
-              "▁a": 4, "a": 5
-            }
-          }
+              "▁a": 4, "a": 5, " ": 6
+            },
+            "merges": []
+          },
+          "added_tokens": [
+            {"id": 0, "content": "<pad>", "special": true},
+            {"id": 1, "content": "<eos>", "special": true},
+            {"id": 2, "content": "<bos>", "special": true},
+            {"id": 3, "content": "<unk>", "special": true}
+          ],
+          "pre_tokenizer": {"type": "Whitespace"}
         }
         """
         try tok.write(to: bundleDir.appendingPathComponent("tokenizer.json"), atomically: true, encoding: .utf8)
+        let tokCfg = """
+        {
+          "tokenizer_class": "PreTrainedTokenizerFast",
+          "bos_token": "<bos>",
+          "eos_token": "<eos>",
+          "unk_token": "<unk>",
+          "pad_token": "<pad>"
+        }
+        """
+        try tokCfg.write(to: bundleDir.appendingPathComponent("tokenizer_config.json"), atomically: true, encoding: .utf8)
 
         let desc = EngineDescription(
             modelID: "embeddinggemma-2-ane",
@@ -667,6 +613,7 @@ struct EmbeddingsAndSpecializationTests {
         #expect(engine.supportedModalities == ["text"])
 
         // 600 single-character tokens exceeds 512 ANE fixed bucket -> typed 400 (not 503)
+        #if canImport(Tokenizers)
         let longText = String(repeating: "a ", count: 600)
         do {
             _ = try await engine.embedBatch([EmbeddingInput(parts: [.text(longText)], promptName: nil)], dimensions: 768)
@@ -674,6 +621,7 @@ struct EmbeddingsAndSpecializationTests {
         } catch let valErr as EmbeddingValidationError {
             #expect(valErr.statusCode == 400)
         }
+        #endif
 
         // Upgrade metadata.json to Multi-Function MLProgram (seq_128..seq_2048) -> auto-discovers all buckets & function names
         let metaMultiFn = """
@@ -959,45 +907,10 @@ struct EmbeddingsAndSpecializationTests {
         }
     }
 
-    @Test("CheckpointPieceTokenizer honors BPE merge ranks, added_tokens, EmbeddingModelFacts ANE clamping, and FactChecking/CodeRetrieval prompts")
+    @Test("EmbeddingModelFacts ANE clamping and FactChecking/CodeRetrieval prompts")
     func testBPEMergesAddedTokensANEFactsAndPromptNames() throws {
         let sandbox = try TestTempSandbox(prefix: "heylook_bpe_tok")
         defer { sandbox.cleanup() }
-
-        // BPE merge rank test: greedy longest-match would greedily take "abc" (if present) or "ab"+"c",
-        // whereas BPE merge rank 0 = ("b", "c") -> "bc" followed by rank 1 = ("a", "bc") -> "abc"
-        // vs rank 0 = ("b", "c") -> "bc" without ("a", "bc") produces ["a", "bc"] even when "ab" is in vocab!
-        let bpeTokenizerJSON = """
-        {
-          "normalizer": {"type": "Replace", "pattern": {"String": " "}, "content": "▁"},
-          "added_tokens": [
-            {"id": 258880, "content": "<|image|>", "special": true}
-          ],
-          "model": {
-            "type": "BPE",
-            "vocab": {
-              "<pad>": 0, "<eos>": 1, "<bos>": 2, "<unk>": 3,
-              "▁": 4, "a": 5, "b": 6, "c": 7,
-              "ab": 8, "bc": 9, "▁a": 10
-            },
-            "merges": [
-              ["b", "c"],
-              ["a", "b"],
-              ["▁", "a"]
-            ]
-          }
-        }
-        """
-        try bpeTokenizerJSON.write(
-            to: sandbox.modelsDir.appendingPathComponent("tokenizer.json"),
-            atomically: true,
-            encoding: .utf8
-        )
-        let bpeTok = try #require(CheckpointPieceTokenizer.load(from: sandbox.modelsDir))
-        // Greedy longest-match on "abc" would emit [8 ("ab"), 7 ("c")]; true BPE merges ("b","c") first -> [5 ("a"), 9 ("bc")]!
-        #expect(bpeTok.encode("abc") == [5, 9])
-        // Added token splits cleanly around BPE text without merging across boundary
-        #expect(bpeTok.encode("abc<|image|> a") == [5, 9, 258880, 10])
 
         // Verify EmbeddingModelFacts clamps ANE maxInputTokens, videoWindows.maxSeconds, and compiled modalities
         let aneDir = sandbox.modelsDir.appendingPathComponent("emb-ane-facts", isDirectory: true)
@@ -1076,14 +989,20 @@ struct EmbeddingsAndSpecializationTests {
         """.write(to: bundleDir.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
         try """
         {
+          "version": "1.0",
           "normalizer": {"type": "Replace", "pattern": {"String": " "}, "content": "▁"},
           "added_tokens": [
+            {"id": 0, "content": "<pad>", "special": true},
+            {"id": 1, "content": "<eos>", "special": true},
+            {"id": 2, "content": "<bos>", "special": true},
+            {"id": 3, "content": "<unk>", "special": true},
             {"id": 258880, "content": "<|image|>", "special": true},
             {"id": 258881, "content": "<|audio|>", "special": true},
             {"id": 258884, "content": "<|video|>", "special": true}
           ],
           "model": {
             "type": "BPE",
+            "unk_token": "<unk>",
             "vocab": {
               "<pad>": 0, "<eos>": 1, "<bos>": 2, "<unk>": 3,
               "▁": 4, "a": 5, "b": 6, "▁a": 7
@@ -1092,6 +1011,15 @@ struct EmbeddingsAndSpecializationTests {
           }
         }
         """.write(to: bundleDir.appendingPathComponent("tokenizer.json"), atomically: true, encoding: .utf8)
+        try """
+        {
+          "tokenizer_class": "PreTrainedTokenizerFast",
+          "bos_token": "<bos>",
+          "eos_token": "<eos>",
+          "unk_token": "<unk>",
+          "pad_token": "<pad>"
+        }
+        """.write(to: bundleDir.appendingPathComponent("tokenizer_config.json"), atomically: true, encoding: .utf8)
 
         let textBundle = coremlDir.appendingPathComponent("EmbeddingGemma2TextANE.mlmodelc", isDirectory: true)
         try FileManager.default.createDirectory(at: textBundle, withIntermediateDirectories: true)
@@ -1116,6 +1044,7 @@ struct EmbeddingsAndSpecializationTests {
         // 10-shape VisionANE metadata maps cleanly to canonical [140, 280] tiers
         #expect(ANETowerInspector.visionTokenBuckets(in: bundleDir) == [140, 280])
 
+        #if canImport(Tokenizers)
         let engine = HybridLocalEmbeddingEngine(checkpointURL: bundleDir, computeOptions: .allNeuralEngine)
         let fakeImagePart = EmbeddingPart.media(
             kind: .image,
@@ -1137,6 +1066,7 @@ struct EmbeddingsAndSpecializationTests {
                 #expect(valErr.localizedDescription.contains("placeholder"))
             }
         }
+        #endif
 
         // 2. GET /v1/models omits chat decoding/cache/settings/template fields on embedding rows
         let harness = try TestRouterHarness()
@@ -1242,7 +1172,11 @@ struct EmbeddingsAndSpecializationTests {
                 ]],
             ]
         )
+        #if canImport(Tokenizers)
         #expect(phResp.status == 400)
+        #else
+        #expect(phResp.status == 503)
+        #endif
     }
 
     @Test("discoverModels skips nested checkpoint subfolders and non-servable TTS checkpoints, and resolveStructuredSchemaJSON validates response_format")

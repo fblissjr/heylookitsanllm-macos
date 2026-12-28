@@ -563,25 +563,6 @@ public enum ProviderConfigSchema {
                     effect: .requiresReload,
                     description: "Template source selection policy over HTTP: auto, jinja, tokenizer_config, or chat_template_json (custom file paths are TOML-only)."
                 ),
-                ConfigFieldDescriptor(
-                    name: "pipeline_ratios",
-                    type: .array,
-                    defaultValue: nil,
-                    itemType: .number,
-                    effect: .requiresReload,
-                    ui: .advanced,
-                    description: "Per-rank decoder layer split ratios for distributed MLX pipeline parallelism (e.g. [0.8, 0.2])."
-                ),
-                ConfigFieldDescriptor(
-                    name: "pipeline_peers",
-                    type: .array,
-                    defaultValue: nil,
-                    itemType: .string,
-                    effect: .requiresReload,
-                    ui: .hidden,
-                    isFileOnly: true,
-                    description: "Peer endpoints in rank order for multi-Mac MLX pipeline execution (file-only)."
-                ),
             ])
 
         case .gguf:
@@ -1321,25 +1302,6 @@ public enum ProviderConfigSchema {
 
     private static func validateValue(_ value: JSONValue, against d: ConfigFieldDescriptor) -> String? {
         if value == .null {
-            return nil
-        }
-
-        // Special pipeline_ratios rule matching config.py:_validate_pipeline_ratios
-        if d.name == "pipeline_ratios" {
-            guard case .array(let items) = value else {
-                return "pipeline_ratios must be a list of positive numbers (e.g. [0.8, 0.2])"
-            }
-            if items.isEmpty {
-                return nil
-            }
-            if items.count < 2 {
-                return "pipeline_ratios requires at least 2 rank weights (e.g. [0.8, 0.2])"
-            }
-            for item in items {
-                guard let num = numericValue(item), num > 0 else {
-                    return "pipeline_ratios entries must be > 0"
-                }
-            }
             return nil
         }
 
